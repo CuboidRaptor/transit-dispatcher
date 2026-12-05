@@ -80,6 +80,15 @@ CITY_LAYERS = {
         "https://maps.oakville.ca/oakgis/rest/services/SBS/Road_Segments/FeatureServer/21",
         "STREET_NAME,SPEED_LIMIT,ONEWAY",
     ),
+    # Point layers: where crossings are controlled. Used to discount crossing risk, not as routes.
+    "Oakville traffic signals": (
+        "https://maps.oakville.ca/oakgis/rest/services/SBS/Traffic_Assets/MapServer/2",
+        "INTERSECTION,OWNERSHIP",
+    ),
+    "Oakville pedestrian crossovers": (
+        "https://maps.oakville.ca/oakgis/rest/services/SBS/Traffic_Assets/MapServer/10",
+        "Status,Control,PXO_Type,Location",
+    ),
 }
 GRAPH_CACHE: dict[tuple[Any, ...], tuple[float, nx.DiGraph, dict[str, Any]]] = {}
 # Public Overpass servers often hang or fail; fail fast and stop retrying them for a while.
@@ -398,6 +407,10 @@ def _feature_bounds(feature: dict[str, Any]) -> tuple[float, float, float, float
             if len(coordinate) >= 2:
                 xs.append(float(coordinate[0]))
                 ys.append(float(coordinate[1]))
+    geometry = feature.get("geometry") or {}
+    if geometry.get("type") == "Point" and len(geometry.get("coordinates") or []) >= 2:
+        xs.append(float(geometry["coordinates"][0]))
+        ys.append(float(geometry["coordinates"][1]))
     if not xs:
         return None
     return min(xs), min(ys), max(xs), max(ys)
@@ -1071,6 +1084,7 @@ def _fetch_graph(origin: Point, destination: Point, mode: str) -> tuple[nx.DiGra
             503,
             "No route network could be loaded from OpenStreetMap or the Town of Oakville GIS services.",
         ) from last_error
+    _apply_crossing_controls(graph, datasets)
     for source in sources:
         source["matched_route_segments"] = matched.get(source["name"], 0)
     now = time.monotonic()
@@ -1486,9 +1500,86 @@ def _node_risk(graph: nx.Graph, node: NodeId) -> float:
     risk = INTERSECTION_RISK[max(ranks)]
     if len(ranks) >= 4:
         risk *= 1.5
-    if tags.get("highway") == "traffic_signals" or tags.get("crossing") in {"traffic_signals", "signals"}:
-        risk *= 0.4
+    risk *= _control_factor(tags)
     return risk
+
+
+SIGNAL_CROSSING_FACTOR = 0.4  # Signalised: traffic is stopped for the crossing.
+CROSSOVER_CROSSING_FACTOR = 0.5  # Pedestrian crossover: drivers must yield; often beacons.
+CROSSING_CONTROL_RADIUS_M = 30.0  # Town points sit at the intersection centre or crossing.
+
+
+def _control_factor(tags: dict[str, Any]) -> float:
+    """How much of an uncontrolled crossing's risk remains at a node with these tags."""
+    if tags.get("highway") == "traffic_signals" or tags.get("crossing") in {"traffic_signals", "signals"}:
+        return SIGNAL_CROSSING_FACTOR
+    if tags.get("oakville:crossing_control") == "crossover":
+        return CROSSOVER_CROSSING_FACTOR
+    return 1.0
+
+
+def _crossing_controls(datasets: dict[str, list[dict[str, Any]]]) -> list[tuple[tuple[float, float], str]]:
+    """((lat, lon), kind) of Town traffic signals and existing pedestrian crossovers."""
+    controls = []
+    for name, kind in (("Oakville traffic signals", "signals"), ("Oakville pedestrian crossovers", "crossover")):
+        for feature in datasets.get(name, []):
+            geometry = feature.get("geometry") or {}
+            properties = feature.get("properties") or {}
+            if kind == "crossover" and str(properties.get("Status") or "").strip() != "Existing":
+                continue  # "Upcoming" crossovers are not built yet.
+            coordinates = geometry.get("coordinates") or []
+            if geometry.get("type") == "Point" and len(coordinates) >= 2:
+                controls.append(((float(coordinates[1]), float(coordinates[0])), kind))
+    return controls
+
+
+def _apply_crossing_controls(graph: nx.DiGraph, datasets: dict[str, list[dict[str, Any]]]) -> int:
+    """Tag intersections and sidewalk crossings near a Town signal or crossover as controlled."""
+    controls = _crossing_controls(datasets)
+    if not controls or not graph:
+        return 0
+    cell = NODE_GRID_CELL
+    by_cell: dict[tuple[int, int], list[tuple[tuple[float, float], str]]] = defaultdict(list)
+    for point, kind in controls:
+        by_cell[(math.floor(point[0] / cell), math.floor(point[1] / cell))].append((point, kind))
+
+    def nearest_kind(point: tuple[float, float]) -> str | None:
+        row, col = math.floor(point[0] / cell), math.floor(point[1] / cell)
+        kinds = {
+            kind
+            for d_row in (-1, 0, 1)
+            for d_col in (-1, 0, 1)
+            for control, kind in by_cell.get((row + d_row, col + d_col), ())
+            if _distance_m(control, point) <= CROSSING_CONTROL_RADIUS_M
+        }
+        # A signal is the stronger control when both are close.
+        return "signals" if "signals" in kinds else "crossover" if kinds else None
+
+    tagged = 0
+    for node, data in graph.nodes(data=True):
+        kind = nearest_kind(data["point"])
+        if kind is None:
+            continue
+        tags = dict(data.get("tags") or {})
+        if kind == "signals":
+            tags["highway"] = "traffic_signals"
+        else:
+            tags.setdefault("oakville:crossing_control", "crossover")
+        data["tags"] = tags
+        tagged += 1
+    for start, end, data in graph.edges(data=True):
+        risk = data["tags"].get("oakville:crossing_risk")
+        if not risk:
+            continue
+        a, b = graph.nodes[start]["point"], graph.nodes[end]["point"]
+        kind = nearest_kind(((a[0] + b[0]) / 2, (a[1] + b[1]) / 2))
+        if kind is not None:
+            factor = SIGNAL_CROSSING_FACTOR if kind == "signals" else CROSSOVER_CROSSING_FACTOR
+            data["tags"] = {**data["tags"], "oakville:crossing_risk": risk * factor}
+    for key in ("_node_risk_cache", "_big_road_cache", "_edge_cost_cache"):
+        graph.graph.pop(key, None)
+    logger.info("[Crossings] %d nodes near %d Town signals/crossovers", tagged, len(controls))
+    return tagged
 
 
 def _big_road_at(graph: nx.Graph, node: NodeId) -> tuple[int, float]:
@@ -1512,8 +1603,7 @@ def _big_road_at(graph: nx.Graph, node: NodeId) -> tuple[int, float]:
         if edge_rank == rank and ((_speed_limit(edge_tags) or 0) >= 60 or _many_lanes(edge_tags)):
             fast_or_wide = True
     risk = CROSSING_RISK[rank] * (FAST_WIDE_CROSSING_FACTOR if fast_or_wide else 1.0)
-    if tags.get("highway") == "traffic_signals" or tags.get("crossing") in {"traffic_signals", "signals"}:
-        risk *= 0.4
+    risk *= _control_factor(tags)
     return rank, risk
 
 

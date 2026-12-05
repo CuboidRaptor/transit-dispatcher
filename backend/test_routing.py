@@ -567,6 +567,37 @@ class RoadCrossingTests(unittest.TestCase):
         self.assertEqual(main._safest_path(graph, "s", "e", "walking", False, False, 30), ["s", "e"])
 
 
+class CrossingControlTests(unittest.TestCase):
+    def point(self, lon, lat, **properties):
+        return {"geometry": {"type": "Point", "coordinates": [lon, lat]}, "properties": properties}
+
+    def test_town_signals_and_existing_crossovers_discount_crossings(self):
+        road = line([[-79.6720, 43.4420], [-79.6680, 43.4420]], SPEED_LIMIT=60)
+        signalled = line([[-79.6710, 43.4415], [-79.6710, 43.4425]], ASSET_TYPE="Sidewalk")
+        crossover = line([[-79.6700, 43.4415], [-79.6700, 43.4425]], ASSET_TYPE="Sidewalk")
+        planned = line([[-79.6690, 43.4415], [-79.6690, 43.4425]], ASSET_TYPE="Sidewalk")
+        datasets = city_datasets(roads=[road], sidewalks=[signalled, crossover, planned])
+        graph, _ = main._build_city_graph(datasets, "walking")
+        datasets["Oakville traffic signals"] = [self.point(-79.6710, 43.4420, INTERSECTION="A/B")]
+        datasets["Oakville pedestrian crossovers"] = [
+            self.point(-79.6700, 43.4420, Status="Existing"),
+            self.point(-79.6690, 43.4420, Status="Upcoming"),
+        ]
+        main._apply_crossing_controls(graph, datasets)
+
+        full = main.CROSSING_RISK[3] * main.FAST_WIDE_CROSSING_FACTOR
+        risks = {}
+        for start, end, data in graph.edges(data=True):
+            if data["tags"].get("oakville:crossing_risk"):
+                risks[round(start[0], 4)] = data["tags"]["oakville:crossing_risk"]
+        self.assertAlmostEqual(risks[-79.671], full * main.SIGNAL_CROSSING_FACTOR)
+        self.assertAlmostEqual(risks[-79.67], full * main.CROSSOVER_CROSSING_FACTOR)
+        self.assertAlmostEqual(risks[-79.669], full)  # Not built yet: no discount.
+
+    def test_point_layers_are_cached_with_bounds(self):
+        self.assertEqual(main._feature_bounds(self.point(-79.67, 43.44)), (-79.67, 43.44, -79.67, 43.44))
+
+
 class HairpinTests(unittest.TestCase):
     def test_out_and_back_along_a_doubled_line_is_cut_but_real_v_junction_is_kept(self):
         graph = nx.DiGraph()
