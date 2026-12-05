@@ -1564,6 +1564,64 @@ def _safest_path(
     raise HTTPException(500, "Safety optimization ended without finding a feasible route.")
 
 
+# Hairpins: overlapping trail/sidewalk lines in town data are often joined only where one ends, so a
+# route can run to that end and double back along the other line. Cut such out-and-back spurs.
+HAIRPIN_MAX_GAP_M = 8.0  # Legs this close are one corridor drawn twice; wider V shapes can be
+# real junctions (e.g. two creek-side trails meeting at a footbridge), so they are kept.
+HAIRPIN_MAX_LEG_M = 250.0  # How far back from the turn to look for the shortcut.
+HAIRPIN_TURN_DEG = 135.0
+
+
+def _turn_degrees(a: tuple[float, float], b: tuple[float, float], c: tuple[float, float]) -> float:
+    scale = math.cos(math.radians(b[0]))
+    first = math.atan2(b[0] - a[0], (b[1] - a[1]) * scale)
+    second = math.atan2(c[0] - b[0], (c[1] - b[1]) * scale)
+    return abs((math.degrees(second - first) + 180) % 360 - 180)
+
+
+def _trim_hairpins(view: _RoutingView, path: list[NodeId]) -> list[NodeId]:
+    """Replace out-and-back spurs with a short hop between the two legs (added to the view overlay)."""
+    path = list(path)
+    point = lambda node: view.node_data(node)["point"]  # noqa: E731
+    i = 1
+    while i < len(path) - 1:
+        apex_turn = _turn_degrees(point(path[i - 1]), point(path[i]), point(path[i + 1]))
+        if i + 2 < len(path):
+            # A U-turn split over two nodes (e.g. via a short connector).
+            apex_turn = max(apex_turn, _turn_degrees(point(path[i - 1]), point(path[i]), point(path[i + 2])))
+        if apex_turn < HAIRPIN_TURN_DEG:
+            i += 1
+            continue
+        best = None  # (saved metres, j, m, hop metres)
+        outbound = 0.0
+        j = i - 1
+        while j >= 0 and outbound <= HAIRPIN_MAX_LEG_M:
+            outbound += _distance_m(point(path[j]), point(path[j + 1]))
+            back = 0.0
+            m = i + 1
+            while m < len(path) and back <= HAIRPIN_MAX_LEG_M:
+                back += _distance_m(point(path[m - 1]), point(path[m]))
+                hop = _distance_m(point(path[j]), point(path[m]))
+                saved = outbound + back - hop
+                if hop <= HAIRPIN_MAX_GAP_M and saved >= hop and (best is None or saved > best[0]):
+                    best = (saved, j, m, hop)
+                m += 1
+            j -= 1
+        if best is None:
+            i += 1
+            continue
+        _, j, m, hop = best
+        a, b = path[j], path[m]
+        if not (b in view.neighbors(a)):
+            tags = dict(view.edge(path[j], path[j + 1])["tags"])
+            view.extra_succ[a][b] = {"length": hop, "tags": tags}
+            view.extra_pred[b][a] = view.extra_succ[a][b]
+        logger.info("[Hairpin] trimmed %.0f m spur with a %.0f m hop", best[0] + hop, hop)
+        path = path[: j + 1] + path[m:]
+        i = max(1, j)
+    return path
+
+
 def _serialize_route(
     graph: Any,
     path: list[NodeId],
@@ -1728,9 +1786,9 @@ def calculate_route(request: RouteRequest) -> dict[str, Any]:
         ],
     )
     start, end = origin_node, destination_node
-    fastest_nodes = _fastest_path(
+    fastest_nodes = _trim_hairpins(graph, _fastest_path(
         graph, start, end, request.mode, request.after_dark, request.bad_weather
-    )
+    ))
     fastest = _serialize_route(
         graph, fastest_nodes, request.mode, request.after_dark, request.bad_weather,
     )
@@ -1740,9 +1798,9 @@ def calculate_route(request: RouteRequest) -> dict[str, Any]:
             422,
             f"The fastest route takes about {fastest['minutes']} minutes, which exceeds your {budget}-minute budget.",
         )
-    safest_nodes = _safest_path(
+    safest_nodes = _trim_hairpins(graph, _safest_path(
         graph, start, end, request.mode, request.after_dark, request.bad_weather, budget
-    )
+    ))
     safest = _serialize_route(
         graph, safest_nodes, request.mode, request.after_dark, request.bad_weather,
     )
@@ -1752,7 +1810,7 @@ def calculate_route(request: RouteRequest) -> dict[str, Any]:
     while parent[unlimited_nodes[-1]] is not None:
         unlimited_nodes.append(parent[unlimited_nodes[-1]])  # type: ignore[arg-type]
     unlimited = _serialize_route(
-        graph, list(reversed(unlimited_nodes)), request.mode, request.after_dark, request.bad_weather,
+        graph, _trim_hairpins(graph, list(reversed(unlimited_nodes))), request.mode, request.after_dark, request.bad_weather,
     )
     direct_km = _distance_m(
         (request.origin.lat, request.origin.lon),

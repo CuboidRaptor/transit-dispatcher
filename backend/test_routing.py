@@ -544,6 +544,31 @@ class RoadCrossingTests(unittest.TestCase):
         self.assertEqual(main._safest_path(graph, "s", "e", "walking", False, False, 30), ["s", "e"])
 
 
+class HairpinTests(unittest.TestCase):
+    def test_out_and_back_along_a_doubled_line_is_cut_but_real_v_junction_is_kept(self):
+        graph = nx.DiGraph()
+        tags = {"highway": "path"}
+        # a -> b -> tip along line A, hop to line B 1 m away, then back along B past b: a doubled line.
+        points = {
+            "a": (43.44000, -79.67000), "b": (43.44030, -79.67000), "tip": (43.44060, -79.67000),
+            "tip2": (43.44060, -79.66999), "b2": (43.44030, -79.66996), "c": (43.44030, -79.66900),
+        }
+        for node, point in points.items():
+            graph.add_node(node, point=point, tags={})
+        for u, v in (("a", "b"), ("b", "tip"), ("tip", "tip2"), ("tip2", "b2"), ("b2", "c")):
+            graph.add_edge(u, v, length=main._distance_m(points[u], points[v]), tags=dict(tags))
+        view = main._RoutingView(graph, "walking", False, False)
+        trimmed = main._trim_hairpins(view, ["a", "b", "tip", "tip2", "b2", "c"])
+        self.assertEqual(trimmed, ["a", "b", "b2", "c"])
+        self.assertLess(main._serialize_route(view, trimmed, "walking", False, False)["distance_km"], 0.13)
+
+        # Two trails meeting at a footbridge: legs 30+ m apart must not be cut across.
+        view = main._RoutingView(graph, "walking", False, False)
+        graph.nodes["b2"]["point"] = (43.44030, -79.66960)
+        self.assertEqual(main._trim_hairpins(view, ["a", "b", "tip", "tip2", "b2", "c"]),
+                         ["a", "b", "tip", "tip2", "b2", "c"])
+
+
 class NearMissTests(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
