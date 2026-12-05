@@ -1,4 +1,7 @@
+import random
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import networkx as nx
@@ -238,6 +241,160 @@ class RoutingTests(unittest.TestCase):
         self.assertNotIn(bike_end, walking)
         self.assertIn(bike_start, biking)
         self.assertIn(bike_end, biking[bike_start])
+
+
+def grid_graph(size: int = 4, seed: int = 7) -> nx.DiGraph:
+    rng = random.Random(seed)
+    tag_options = [
+        {"highway": "primary", "maxspeed": "60", "lanes": "4"},
+        {"highway": "secondary"},
+        {"highway": "residential", "sidewalk": "both"},
+        {"highway": "footway", "surface": "asphalt", "lit": "yes"},
+        {"highway": "path", "surface": "gravel"},
+        {"highway": "cycleway", "lit": "no"},
+    ]
+    graph = nx.DiGraph()
+    for row in range(size):
+        for col in range(size):
+            graph.add_node((row, col), point=(43.44 + row * 0.004, -79.67 + col * 0.004), tags={})
+    for row in range(size):
+        for col in range(size):
+            for d_row, d_col in ((0, 1), (1, 0)):
+                other = (row + d_row, col + d_col)
+                if other not in graph:
+                    continue
+                tags = rng.choice(tag_options)
+                length = rng.uniform(250, 700)
+                graph.add_edge((row, col), other, length=length, tags=dict(tags))
+                graph.add_edge(other, (row, col), length=length, tags=dict(tags))
+    return graph
+
+
+def reference_metrics(graph, path, mode, after_dark, bad_weather):
+    minutes = risk = 0.0
+    for a, b in zip(path, path[1:]):
+        edge = graph[a][b]
+        risk_factor, speed = main._edge_cost(edge, mode, after_dark, bad_weather)
+        minutes += edge["length"] / (speed * 1000 / 60)
+        risk += edge["length"] / 1000 * risk_factor + main._node_risk(graph.nodes[b], graph.degree[b])
+    return minutes, risk
+
+
+class PerformanceRefactorTests(unittest.TestCase):
+    def test_grid_nearest_node_matches_brute_force(self):
+        rng = random.Random(3)
+        graph = nx.DiGraph()
+        for node in range(500):
+            graph.add_node(node, point=(43.40 + rng.random() * 0.08, -79.75 + rng.random() * 0.1), tags={})
+        for _ in range(200):
+            point = (43.38 + rng.random() * 0.12, -79.77 + rng.random() * 0.14)
+            expected = min(graph.nodes, key=lambda n: main._distance_m(graph.nodes[n]["point"], point))
+            actual = main._nearest_node(graph, point)
+            self.assertAlmostEqual(
+                main._distance_m(graph.nodes[actual]["point"], point),
+                main._distance_m(graph.nodes[expected]["point"], point),
+            )
+
+    def test_safest_path_matches_brute_force_optimum(self):
+        for mode, after_dark, bad_weather in (
+            ("walking", False, False),
+            ("biking", True, False),
+            ("walking", True, True),
+        ):
+            graph = grid_graph()
+            start, end = (0, 0), (3, 3)
+            candidates = [
+                reference_metrics(graph, path, mode, after_dark, bad_weather)
+                for path in nx.all_simple_paths(graph, start, end)
+            ]
+            fastest = min(minutes for minutes, _ in candidates)
+            for factor in (1.0, 1.15, 1.5, 3.0):
+                budget = fastest * factor + 1e-6
+                best_risk = min(risk for minutes, risk in candidates if minutes <= budget)
+                path = main._safest_path(graph, start, end, mode, after_dark, bad_weather, budget)
+                minutes, risk = reference_metrics(graph, path, mode, after_dark, bad_weather)
+                self.assertLessEqual(minutes, budget + 1e-6)
+                self.assertAlmostEqual(risk, best_risk, places=9)
+
+    def test_route_request_does_not_mutate_cached_graph(self):
+        graph = grid_graph()
+        nodes, edges = graph.number_of_nodes(), graph.number_of_edges()
+        request = main.RouteRequest(
+            origin={"label": "Start", "lat": 43.4401, "lon": -79.6699},
+            destination={"label": "End", "lat": 43.4519, "lon": -79.6581},
+            mode="walking",
+            budget_minutes=120,
+        )
+        with patch.object(main, "_fetch_graph", return_value=(graph, {})):
+            result = main.calculate_route(request)
+
+        self.assertEqual(graph.number_of_nodes(), nodes)
+        self.assertEqual(graph.number_of_edges(), edges)
+        self.assertNotIn("__route_origin__", graph)
+        self.assertLessEqual(result["safest"]["minutes"], request.budget_minutes)
+
+
+class MapDataCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.origin = main.Point(label="Start", lat=43.444, lon=-79.669)
+        self.destination = main.Point(label="End", lat=43.445, lon=-79.668)
+        main.GRAPH_CACHE.clear()
+        main.CITY_CACHE.clear()
+        main._overpass_skip_until = 0.0
+
+    tearDown = setUp
+
+    def test_cached_layers_are_clipped_locally_without_download(self):
+        inside = {
+            "geometry": {"type": "LineString", "coordinates": [[-79.669, 43.444], [-79.668, 43.445]]},
+            "properties": {"STREET_NAME": "Inside", "SPEED_LIMIT": 40},
+        }
+        outside = {
+            "geometry": {"type": "LineString", "coordinates": [[-79.50, 43.60], [-79.49, 43.61]]},
+            "properties": {"STREET_NAME": "Outside", "SPEED_LIMIT": 40},
+        }
+        for name in main.CITY_LAYERS:
+            features = [inside, outside] if name == "Oakville road network" else []
+            main.CITY_CACHE[name] = [(main._feature_bounds(f), f) for f in features]
+
+        with (
+            patch.object(main.requests, "post", side_effect=main.requests.ConnectionError()),
+            patch.object(main, "_fetch_city_features", side_effect=AssertionError("downloaded")),
+        ):
+            graph, metadata = main._fetch_graph(self.origin, self.destination, "walking")
+
+        road = next(s for s in metadata["sources"] if s["name"] == "Oakville road network")
+        self.assertEqual(road["features"], 1)
+        self.assertGreater(graph.number_of_edges(), 0)
+
+    def test_overpass_is_skipped_during_cooldown_after_failure(self):
+        for name in main.CITY_LAYERS:
+            main.CITY_CACHE[name] = []
+        with patch.object(main.requests, "post", side_effect=main.requests.Timeout()) as post:
+            with self.assertRaises(main.HTTPException):
+                main._fetch_graph(self.origin, self.destination, "walking")
+            calls_after_failure = post.call_count
+            with self.assertRaises(main.HTTPException):
+                main._fetch_graph(self.origin, self.destination, "biking")
+
+        self.assertGreater(calls_after_failure, 0)
+        self.assertEqual(post.call_count, calls_after_failure)
+
+    def test_city_layer_round_trips_through_disk_cache(self):
+        name = "Oakville trails"
+        feature = {
+            "geometry": {"type": "LineString", "coordinates": [[-79.669, 43.444], [-79.668, 43.445]]},
+            "properties": {"ASSET_TYPE": "Multi-use"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(main, "CITY_CACHE_DIR", Path(directory)):
+                with patch.object(main, "_fetch_city_features", return_value=[feature]) as fetch:
+                    main._refresh_city_layer(name)
+                    main.CITY_CACHE.clear()
+                    main._refresh_city_layer(name)
+
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(len(main.CITY_CACHE[name]), 1)
 
 
 if __name__ == "__main__":
