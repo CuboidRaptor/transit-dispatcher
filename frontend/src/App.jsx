@@ -3,7 +3,8 @@ import {
   ArrowDownUp, Bike, Check, ChevronDown, CloudRain, Footprints, LocateFixed, MapPin, Moon,
   ExternalLink, Navigation, Share2, TriangleAlert, X,
 } from "lucide-react";
-import { CircleMarker, MapContainer, Polyline, TileLayer, Tooltip, useMap, useMapEvents } from "react-leaflet";
+import L from "leaflet";
+import { CircleMarker, MapContainer, Marker, Polyline, TileLayer, Tooltip, useMap, useMapEvents } from "react-leaflet";
 
 // Same origin in production builds (e.g. Vercel serves /api); the local API server in development.
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? "http://localhost:8000" : "");
@@ -109,7 +110,28 @@ function FitRoutes({ routes, origin, destination }) {
   return null;
 }
 
-const NEAR_MISS_COLOR = "#b8503d";
+const cautionIcons = new Map();
+
+// Road-style caution sign; bigger with more reports, with a count badge once there are several.
+function cautionIcon(reports) {
+  const level = Math.min(reports, 5);
+  if (!cautionIcons.has(level)) {
+    const size = 24 + level * 2;
+    const badge = reports > 1 ? `<span class="near-miss-count">${level === 5 ? "5+" : level}</span>` : "";
+    cautionIcons.set(level, L.divIcon({
+      className: "near-miss-icon",
+      iconSize: [size, size],
+      iconAnchor: [size / 2, size * 0.62],
+      tooltipAnchor: [0, -size * 0.55],
+      html: `<svg viewBox="0 0 24 24" width="${size}" height="${size}" aria-hidden="true">
+        <path d="M12 2.2 23 21.2H1Z" fill="#f5c400" stroke="#1d1d1b" stroke-width="1.6" stroke-linejoin="round"/>
+        <rect x="10.9" y="8.4" width="2.2" height="7" rx="1.1" fill="#1d1d1b"/>
+        <circle cx="12" cy="18.1" r="1.3" fill="#1d1d1b"/>
+      </svg>${badge}`,
+    }));
+  }
+  return cautionIcons.get(level);
+}
 const LOCATION_ACCURACY_M = 75;
 
 function NearMissLayer({ refreshKey }) {
@@ -141,13 +163,12 @@ function NearMissLayer({ refreshKey }) {
     return () => clearTimeout(timer.current);
   }, [refreshKey]);
   return spots.map((spot) => (
-    <CircleMarker key={`${spot.lat},${spot.lon}`} center={[spot.lat, spot.lon]}
-      radius={6 + Math.min(spot.reports, 5)}
-      pathOptions={{ color: "#fff", weight: 2, fillColor: NEAR_MISS_COLOR, fillOpacity: 0.85 }}>
-      <Tooltip direction="top" offset={[0, -6]}>
+    <Marker key={`${spot.lat},${spot.lon}`} position={[spot.lat, spot.lon]} icon={cautionIcon(spot.reports)}
+      keyboard={false} alt={`${spot.reports} near misses reported`}>
+      <Tooltip direction="top">
         {spot.reports} near miss{spot.reports === 1 ? "" : "es"} reported
       </Tooltip>
-    </CircleMarker>
+    </Marker>
   ));
 }
 

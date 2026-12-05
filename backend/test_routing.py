@@ -55,13 +55,15 @@ class RoutingTests(unittest.TestCase):
 
         self.assertEqual(error.exception.status_code, 422)
 
-    def test_safety_search_limit_is_reported(self):
+    def test_safety_search_limit_still_returns_a_route(self):
+        # Hitting the exact-search limit used to fail with a 503; it now falls back to a
+        # weighted search that still respects the budget.
         graph = sample_graph()
         with patch.object(main, "MAX_SAFETY_SEARCH_LABELS", 2):
-            with self.assertRaises(main.HTTPException) as error:
-                main._safest_path(graph, 1, 4, "walking", False, False, 30)
+            path = main._safest_path(graph, 1, 4, "walking", False, False, 30)
 
-        self.assertEqual(error.exception.status_code, 503)
+        self.assertEqual((path[0], path[-1]), (1, 4))
+        self.assertLessEqual(main._serialize_route(graph, path, "walking", False, False)["minutes"], 30)
 
     def test_api_response_contains_comparison_and_sustainability_estimates(self):
         request = main.RouteRequest(
@@ -326,6 +328,25 @@ class PerformanceRefactorTests(unittest.TestCase):
                 minutes, risk = reference_metrics(graph, path, mode, after_dark, bad_weather)
                 self.assertLessEqual(minutes, budget + 1e-6)
                 self.assertAlmostEqual(risk, best_risk, places=9)
+
+    def test_search_limit_falls_back_to_a_route_within_budget(self):
+        graph = grid_graph(size=5, seed=11)
+        start, end = (0, 0), (4, 4)
+        candidates = [
+            reference_metrics(graph, path, "walking", False, False)
+            for path in nx.all_simple_paths(graph, start, end)
+        ]
+        fastest = min(minutes for minutes, _ in candidates)
+        for factor in (1.0, 1.2, 1.6, 3.0):
+            budget = fastest * factor + 1e-6
+            best_risk = min(risk for minutes, risk in candidates if minutes <= budget)
+            fastest_risk = min(candidates)[1]
+            with patch.object(main, "MAX_SAFETY_SEARCH_LABELS", 3):
+                path = main._safest_path(graph, start, end, "walking", False, False, budget)
+            minutes, risk = reference_metrics(graph, path, "walking", False, False)
+            self.assertLessEqual(minutes, budget + 1e-6)
+            self.assertLessEqual(risk, fastest_risk + 1e-9)  # Never worse than the fastest route.
+            self.assertGreaterEqual(risk, best_risk - 1e-9)
 
     def test_route_request_does_not_mutate_cached_graph(self):
         graph = grid_graph()

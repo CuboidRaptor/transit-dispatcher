@@ -94,7 +94,10 @@ CITY_CACHE_SAVED_AT: dict[str, float] = {}
 FREEWAY_SPEED_KMH = 90
 DEAD_END_SNAP_M = 12.0
 ISLAND_BRIDGE_M = 20.0
-MAX_SAFETY_SEARCH_LABELS = 60_000
+# Exact safer-route search limits. Long town-wide walks need up to ~320k labels (~110 MB, a few
+# seconds); past either limit a fast weighted search takes over so the request still succeeds.
+MAX_SAFETY_SEARCH_LABELS = 500_000
+MAX_SAFETY_SEARCH_SECONDS = float(os.getenv("MAX_SAFETY_SEARCH_SECONDS", "6"))
 NodeId = int | str | tuple[float, float]
 SegmentIndex = dict[
     tuple[int, int],
@@ -1286,13 +1289,14 @@ def _as_view(graph: Any, mode: str, after_dark: bool, bad_weather: bool) -> _Rou
 def _dijkstra(
     view: _RoutingView,
     source: NodeId,
-    metric: int,
+    metric: int | tuple[float, float],
     reverse: bool = False,
     cutoff: float | None = None,
     allowed: set[NodeId] | None = None,
     target: NodeId | None = None,
 ) -> tuple[dict[NodeId, float], dict[NodeId, NodeId | None]]:
-    """Dijkstra on minutes (metric=0) or risk (metric=1); returns finalized distances only."""
+    """Dijkstra on minutes (metric=0), risk (metric=1) or a (minutes, risk) weighted sum of both;
+    returns finalized distances only."""
     best: dict[NodeId, float] = {source: 0.0}
     parent: dict[NodeId, NodeId | None] = {source: None}
     done: dict[NodeId, float] = {}
@@ -1308,7 +1312,8 @@ def _dijkstra(
         for other in view.predecessors(node) if reverse else view.neighbors(node):
             if other in done or (allowed is not None and other not in allowed):
                 continue
-            weight = (view.metrics(other, node) if reverse else view.metrics(node, other))[metric]
+            edge = view.metrics(other, node) if reverse else view.metrics(node, other)
+            weight = edge[metric] if isinstance(metric, int) else metric[0] * edge[0] + metric[1] * edge[1]
             candidate = distance + weight
             if cutoff is not None and candidate > cutoff:
                 continue
@@ -1564,7 +1569,12 @@ def _safest_path(
     queue: list[tuple[float, float, int, NodeId, int]] = [(risk_to_go[start], 0.0, 0, start, 0)]
     next_id = 1
     sequence = 1
+    deadline = time.monotonic() + MAX_SAFETY_SEARCH_SECONDS
+    pops = 0
     while queue and next_id < MAX_SAFETY_SEARCH_LABELS:
+        pops += 1
+        if pops % 2048 == 0 and time.monotonic() > deadline:
+            break
         _, minutes, _, node, label_id = heapq.heappop(queue)
         current = labels[node].get(label_id)
         if current is None:
@@ -1602,11 +1612,52 @@ def _safest_path(
             )
             sequence += 1
     if queue:
-        raise HTTPException(
-            503,
-            "Safety optimization reached its search limit. Try a shorter route or a smaller time budget.",
-        )
+        # Long trips can have too many time/risk trade-offs to search exactly; settle for the
+        # Lagrangian approximation, which always fits the budget and is usually optimal or close.
+        logger.info("[SaferRoute] exact search stopped at %d labels; using weighted search", next_id)
+        return _weighted_safest_path(view, start, end, budget, set(time_to_go))
     raise HTTPException(500, "Safety optimization ended without finding a feasible route.")
+
+
+def _weighted_safest_path(
+    view: _RoutingView, start: NodeId, end: NodeId, budget: float, allowed: set[NodeId]
+) -> list[NodeId]:
+    """Safest route within the budget via LARAC: minimise risk + λ·minutes, searching for the λ
+    where the route just fits. Each step is one Dijkstra, so it scales to long trips."""
+
+    def route(weights: int | tuple[float, float]) -> tuple[list[NodeId], float, float]:
+        _, parent = _dijkstra(view, start, metric=weights, allowed=allowed, target=end)
+        if end not in parent:
+            raise HTTPException(422, "No walkable or bikeable route was found between those places.")
+        nodes = [end]
+        while parent[nodes[-1]] is not None:
+            nodes.append(parent[nodes[-1]])  # type: ignore[arg-type]
+        nodes.reverse()
+        minutes = risk = 0.0
+        for a, b in zip(nodes, nodes[1:]):
+            edge_minutes, edge_risk = view.metrics(a, b)
+            minutes += edge_minutes
+            risk += edge_risk
+        return nodes, minutes, risk
+
+    too_slow = route(1)  # Lowest risk, ignoring time.
+    if too_slow[1] <= budget:
+        return too_slow[0]
+    fits = route(0)  # Fastest; fits, since the caller checked the budget.
+    for _ in range(30):
+        time_gap = fits[1] - too_slow[1]
+        if time_gap >= 0:
+            break
+        weight = (too_slow[2] - fits[2]) / -time_gap
+        candidate = route((weight, 1.0))
+        candidate_cost = candidate[2] + weight * candidate[1]
+        if candidate_cost >= too_slow[2] + weight * too_slow[1] - 1e-9:
+            break  # No route beats the current pair at this weight: best fitting route found.
+        if candidate[1] <= budget:
+            fits = candidate
+        else:
+            too_slow = candidate
+    return fits[0]
 
 
 # Hairpins: overlapping trail/sidewalk lines in town data are often joined only where one ends, so a
