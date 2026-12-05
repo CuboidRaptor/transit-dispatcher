@@ -282,6 +282,10 @@ def reference_metrics(graph, path, mode, after_dark, bad_weather):
         risk_factor, speed = main._edge_cost(edge, mode, after_dark, bad_weather)
         minutes += edge["length"] / (speed * 1000 / 60)
         risk += edge["length"] / 1000 * risk_factor + main._node_risk(graph, b)
+        big_rank, crossing = main._big_road_at(graph, b)
+        if main.ROAD_CLASS_RANK[main._road_class(edge["tags"])] < big_rank:
+            risk += crossing
+        risk += edge["tags"].get("oakville:crossing_risk", 0.0)
     return minutes, risk
 
 
@@ -492,6 +496,52 @@ class CityNetworkConnectivityTests(unittest.TestCase):
 
         self.assertEqual(main._nearest_node(graph, (43.4400, -79.6689)), "island-a")
         self.assertIn(main._snap_to_network(graph, (43.4400, -79.6689)), range(6))
+
+
+class RoadCrossingTests(unittest.TestCase):
+    def two_way(self, graph, a, b, length, tags):
+        graph.add_edge(a, b, length=length, tags=dict(tags))
+        graph.add_edge(b, a, length=length, tags=dict(tags))
+
+    def test_stepping_onto_arterial_costs_but_riding_along_it_does_not(self):
+        graph = nx.DiGraph()
+        for node, point in {"side": (43.4400, -79.6700), "j": (43.4410, -79.6700), "a1": (43.4410, -79.6710),
+                            "a2": (43.4410, -79.6690)}.items():
+            graph.add_node(node, point=point, tags={})
+        arterial = {"highway": "primary", "maxspeed": "60"}
+        self.two_way(graph, "side", "j", 100, {"highway": "residential"})
+        self.two_way(graph, "a1", "j", 80, arterial)
+        self.two_way(graph, "j", "a2", 80, arterial)
+        view = main._RoutingView(graph, "walking", False, False)
+
+        along = view.metrics("a1", "j")[1]
+        onto = view.metrics("side", "j")[1]
+        expected = main.CROSSING_RISK[3] * main.FAST_WIDE_CROSSING_FACTOR
+        self.assertAlmostEqual(onto - (0.1 * 0.6 + main._node_risk(graph, "j")), expected)
+        self.assertAlmostEqual(along - (0.08 * main.ROAD_CLASS_RISK["arterial"] * 1.5 + main._node_risk(graph, "j")), 0)
+
+    def test_sidewalk_line_across_arterial_is_tagged_but_trail_is_not(self):
+        road = line([[-79.6720, 43.4420], [-79.6680, 43.4420]], SPEED_LIMIT=60)
+        sidewalk = line([[-79.6700, 43.4415], [-79.6700, 43.4425]], ASSET_TYPE="Sidewalk")
+        trail = line([[-79.6690, 43.4415], [-79.6690, 43.4425]], ASSET_TYPE="Multi-use")
+        graph, _ = main._build_city_graph(city_datasets(roads=[road], sidewalks=[sidewalk], trails=[trail]), "walking")
+
+        tagged = {(data["tags"].get("highway"), bool(data["tags"].get("oakville:trail_asset_type")))
+                  for _, _, data in graph.edges(data=True) if data["tags"].get("oakville:crossing_risk")}
+        self.assertEqual(tagged, {("footway", False)})
+        crossing = next(d for _, _, d in graph.edges(data=True) if d["tags"].get("oakville:crossing_risk"))
+        self.assertAlmostEqual(crossing["tags"]["oakville:crossing_risk"],
+                               main.CROSSING_RISK[3] * main.FAST_WIDE_CROSSING_FACTOR)
+
+    def test_safest_walk_prefers_one_crossing_over_two(self):
+        graph = nx.DiGraph()
+        for node in ("s", "e", "m"):
+            graph.add_node(node, point=(43.44, -79.67), tags={})
+        cross = {"highway": "footway", "oakville:crossing_risk": 0.6}
+        self.two_way(graph, "s", "e", 300, cross)  # Direct, one crossing.
+        self.two_way(graph, "s", "m", 160, cross)  # Shorter legs, two crossings.
+        self.two_way(graph, "m", "e", 160, cross)
+        self.assertEqual(main._safest_path(graph, "s", "e", "walking", False, False, 30), ["s", "e"])
 
 
 class NearMissTests(unittest.TestCase):

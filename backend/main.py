@@ -687,7 +687,62 @@ def _build_city_graph(
                         _add_city_edge(graph, end, start, distance, connector_tags)
 
     _join_dead_ends(graph)
+    _tag_road_crossings(graph)
     return graph, edge_counts
+
+
+def _segments_cross(p1: NodeId, p2: NodeId, q1: NodeId, q2: NodeId) -> bool:
+    def turn(a: NodeId, b: NodeId, c: NodeId) -> float:
+        return (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+
+    return turn(p1, p2, q1) * turn(p1, p2, q2) < 0 and turn(q1, q2, p1) * turn(q1, q2, p2) < 0
+
+
+def _cells_under(a: NodeId, b: NodeId, cell: float) -> list[tuple[int, int]]:
+    rows = sorted((math.floor(a[0] / cell), math.floor(b[0] / cell)))
+    cols = sorted((math.floor(a[1] / cell), math.floor(b[1] / cell)))
+    return [(row, col) for row in range(rows[0], rows[1] + 1) for col in range(cols[0], cols[1] + 1)]
+
+
+def _tag_road_crossings(graph: nx.DiGraph) -> int:
+    """Tag sidewalk lines and connectors that cross a collector or arterial without a shared node.
+
+    The town's sidewalk lines run straight across roads at crosswalks, so routing would otherwise
+    see those crossings as free. Trails and streets are left out: where they pass a big road without
+    a shared vertex it is usually a bridge or underpass, and the data has no bridge flags.
+    """
+    cell = 0.001
+    roads: dict[tuple[int, int], list[tuple[NodeId, NodeId, float]]] = defaultdict(list)
+    for start, end, data in graph.edges(data=True):
+        tags = data["tags"]
+        if start > end or tags.get("oakville:network_connector"):
+            continue
+        rank = ROAD_CLASS_RANK[_road_class(tags)]
+        if rank < 2:
+            continue
+        risk = CROSSING_RISK[rank]
+        if (_speed_limit(tags) or 0) >= 60 or _many_lanes(tags):
+            risk *= FAST_WIDE_CROSSING_FACTOR
+        for key in _cells_under(start, end, cell):
+            roads[key].append((start, end, risk))
+
+    tagged = 0
+    for start, end, data in graph.edges(data=True):
+        tags = data["tags"]
+        sidewalk_line = tags.get("highway") == "footway" and not tags.get("oakville:trail_asset_type")
+        if not (sidewalk_line or tags.get("oakville:network_connector")):
+            continue
+        worst = 0.0
+        for key in _cells_under(start, end, cell):
+            for a, b, risk in roads.get(key, ()):
+                if risk > worst and {a, b}.isdisjoint((start, end)) and _segments_cross(start, end, a, b):
+                    worst = risk
+        if worst:
+            # Copy so tags shared with other edges of the same line are not changed.
+            data["tags"] = {**tags, "oakville:crossing_risk": worst}
+            tagged += 1
+    logger.info("[Crossings] tagged %d sidewalk crossings of big roads", tagged)
+    return tagged
 
 
 def _project_onto_segment(
@@ -1090,6 +1145,7 @@ class _RoutingView:
             (mode, after_dark, bad_weather), {}
         )
         self._node_risk_cache: dict[NodeId, float] = graph.graph.setdefault("_node_risk_cache", {})
+        self._big_road_cache: dict[NodeId, tuple[int, float]] = graph.graph.setdefault("_big_road_cache", {})
         # Reports can change between requests, so near-miss zones are resolved per request.
         self._near_miss_index = NEAR_MISSES.zone_index()
         self._zones: dict[NodeId, tuple[tuple[float, float], float] | None] = {}
@@ -1121,6 +1177,18 @@ class _RoutingView:
             cached = _node_risk(self.graph, node)
             self._node_risk_cache[node] = cached
         return cached
+
+    def crossing_risk(self, data: dict[str, Any], end: NodeId) -> float:
+        """Penalty for stepping onto a bigger road from a smaller way: crossing or joining it."""
+        cached = self._big_road_cache.get(end)
+        if cached is None:
+            cached = _big_road_at(self.graph, end)
+            self._big_road_cache[end] = cached
+        rank, risk = cached
+        if not risk:
+            return 0.0
+        own = 0 if data["tags"].get("oakville:network_connector") else ROAD_CLASS_RANK[_road_class(data["tags"])]
+        return risk if own < rank else 0.0
 
     def neighbors(self, node: NodeId) -> list[NodeId]:
         base = list(self.graph.adj[node]) if node in self.graph else []
@@ -1156,6 +1224,8 @@ class _RoutingView:
         risk_factor, speed_kmh = cost
         distance = data["length"]
         risk = distance / 1000 * risk_factor + self.node_risk(end) + self.near_miss_risk(start, end)
+        if not (overlay and end in overlay):
+            risk += self.crossing_risk(data, end) + data["tags"].get("oakville:crossing_risk", 0.0)
         minutes = distance / (speed_kmh * 1000 / 60)
         result = (minutes, risk)
         self._metrics[key] = result
@@ -1223,6 +1293,11 @@ BIKE_FACILITY_FACTOR = {
 }
 # Intersection risk by the largest road class meeting there (path, local, collector, arterial).
 INTERSECTION_RISK = (0.005, 0.04, 0.10, 0.30)
+# Crossing or joining a big road from a smaller way (side street, trail, sidewalk), by that road's
+# class. An unsignalled arterial crossing costs as much as ~400 m riding on the arterial or ~6 km of
+# trail. Town data has no signal locations, so every crossing is treated as unsignalled.
+CROSSING_RISK = (0.0, 0.0, 0.15, 0.6)
+FAST_WIDE_CROSSING_FACTOR = 1.5  # 60+ km/h or 4+ lanes: more to cross, less time to judge gaps.
 
 
 def _speed_limit(tags: dict[str, Any]) -> int | None:
@@ -1364,6 +1439,32 @@ def _node_risk(graph: nx.Graph, node: NodeId) -> float:
     if tags.get("highway") == "traffic_signals" or tags.get("crossing") in {"traffic_signals", "signals"}:
         risk *= 0.4
     return risk
+
+
+def _big_road_at(graph: nx.Graph, node: NodeId) -> tuple[int, float]:
+    """Biggest road class touching a node and the penalty for crossing onto it there."""
+    if node not in graph:
+        return 0, 0.0
+    tags = graph.nodes[node].get("tags", {})
+    if tags.get("bridge") == "yes" or tags.get("tunnel") == "yes":
+        return 0, 0.0
+    neighbors = set(graph.adj[node])
+    if graph.is_directed():
+        neighbors |= set(graph.pred[node])
+    rank, fast_or_wide = 0, False
+    for other in neighbors:
+        edge_tags = (graph[node][other] if graph.has_edge(node, other) else graph[other][node])["tags"]
+        if edge_tags.get("oakville:network_connector"):
+            continue
+        edge_rank = ROAD_CLASS_RANK[_road_class(edge_tags)]
+        if edge_rank > rank:
+            rank, fast_or_wide = edge_rank, False
+        if edge_rank == rank and ((_speed_limit(edge_tags) or 0) >= 60 or _many_lanes(edge_tags)):
+            fast_or_wide = True
+    risk = CROSSING_RISK[rank] * (FAST_WIDE_CROSSING_FACTOR if fast_or_wide else 1.0)
+    if tags.get("highway") == "traffic_signals" or tags.get("crossing") in {"traffic_signals", "signals"}:
+        risk *= 0.4
+    return rank, risk
 
 
 def _edge_metrics(
