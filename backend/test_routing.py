@@ -411,6 +411,17 @@ class SafetyWeightingTests(unittest.TestCase):
         self.assertEqual(main._safest_path(graph, "s", "e", "walking", False, False, 30), ["s", "t", "e"])
         self.assertEqual(main._safest_path(graph, "s", "e", "walking", False, False, 19), ["s", "r", "e"])
 
+        request = main.RouteRequest(
+            origin={"label": "S", "lat": 43.440, "lon": -79.670},
+            destination={"label": "E", "lat": 43.443, "lon": -79.670},
+            mode="walking",
+            budget_minutes=19,
+        )
+        with patch.object(main, "_fetch_graph", return_value=(graph, {})):
+            result = main.calculate_route(request)
+        unlimited = result["safest_without_limit"]
+        self.assertGreater(unlimited["minutes"], request.budget_minutes)
+        self.assertGreater(unlimited["safety_score"], result["safest"]["safety_score"])
 
 
 def line(coordinates, **properties):

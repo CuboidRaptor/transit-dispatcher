@@ -106,6 +106,17 @@ function scoreLevel(score) {
   return score >= 80 ? "good" : score >= 60 ? "fair" : "poor";
 }
 
+function resultsNote(routes, budget) {
+  const unlimited = routes.safest_without_limit;
+  if (unlimited && unlimited.safety_score > routes.safest.safety_score && unlimited.minutes > budget) {
+    return `A safer route (score ${unlimited.safety_score}) takes about ${unlimited.minutes} min. Raise the time limit to use it.`;
+  }
+  if (unlimited && routes.safest.minutes < budget) {
+    return "This is the safest route; more time won't change it.";
+  }
+  return `About ${routes.sustainability.calories_burned} kcal · ${routes.sustainability.co2_saved_kg} kg CO₂ saved vs driving`;
+}
+
 function RouteRow({ kind, title, route, extra }) {
   return (
     <div className={`route-row route-row-${kind}`}>
@@ -134,12 +145,19 @@ export default function App() {
   const [routes, setRoutes] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  // True once a search has run for the current places and options; the slider then re-runs it,
+  // even after a "doesn't fit your time limit" error.
+  const [searched, setSearched] = useState(false);
+  const latestRequest = useRef(0);
 
   const runRoute = async () => {
     if (!origin.selected || !destination.selected) {
       setError("Choose a start and destination from the search suggestions.");
       return;
     }
+    const requestId = ++latestRequest.current;
+    const isStale = () => requestId !== latestRequest.current;
+    setSearched(true);
     setLoading(true);
     setError("");
     try {
@@ -152,6 +170,7 @@ export default function App() {
         }),
       });
       const data = await response.json();
+      if (isStale()) return;
       if (!response.ok) throw new Error(data.detail || "Could not calculate routes.");
       setRoutes(data);
       if (window.matchMedia(COMPACT_QUERY).matches) {
@@ -159,15 +178,16 @@ export default function App() {
         window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? "auto" : "smooth" });
       }
     } catch (reason) {
+      if (isStale()) return;
       setError(reason.message || "Could not reach the routing service.");
       setRoutes(null);
     } finally {
-      setLoading(false);
+      if (!isStale()) setLoading(false);
     }
   };
   const debounce = useRef();
   useEffect(() => {
-    if (!routes) return;
+    if (!searched) return;
     clearTimeout(debounce.current);
     debounce.current = setTimeout(runRoute, 650);
     return () => clearTimeout(debounce.current);
@@ -175,19 +195,25 @@ export default function App() {
 
   const routeLines = useMemo(() => routes ? [routes.fastest, routes.safest] : [], [routes]);
   const extraMinutes = routes ? Math.max(0, routes.safest.minutes - routes.fastest.minutes) : 0;
+  const resetResults = () => {
+    latestRequest.current += 1; // Drop any response still in flight for the old inputs.
+    setRoutes(null);
+    setSearched(false);
+    setLoading(false);
+  };
   const editPlace = (setter, text) => {
     setter({ label: text, selected: false });
-    setRoutes(null);
+    resetResults();
     setError("");
   };
   const selectPlace = (setter, place) => {
     setter({ ...place, selected: true });
-    setRoutes(null);
+    resetResults();
     setError("");
   };
   const changeOption = (apply) => {
     apply();
-    setRoutes(null);
+    resetResults();
   };
   const usingFallback = routes?.data_sources?.routing_network?.includes("unavailable");
 
@@ -220,9 +246,7 @@ export default function App() {
               <RouteRow kind="safe" title="Safer route" route={routes.safest}
                 extra={extraMinutes ? `+${extraMinutes} min` : "no extra time"} />
               <RouteRow kind="fast" title="Fastest route" route={routes.fastest} />
-              <p className="results-foot">
-                About {routes.sustainability.calories_burned} kcal · {routes.sustainability.co2_saved_kg} kg CO₂ saved vs driving
-              </p>
+              <p className="results-foot">{resultsNote(routes, budget)}</p>
             </section>
           )}
         </section>
@@ -239,7 +263,7 @@ export default function App() {
                 icon={<span className="start-dot" />} placeholder="Search a place or address"
                 onChange={(text) => editPlace(setOrigin, text)} onSelect={(place) => selectPlace(setOrigin, place)} />
               <button type="button" className="icon-button swap-button" aria-label="Swap start and destination"
-                onClick={() => { setOrigin(destination); setDestination(origin); setRoutes(null); }}>
+                onClick={() => { setOrigin(destination); setDestination(origin); resetResults(); }}>
                 <ArrowDownUp size={18} />
               </button>
               <PlaceField id="destination" label="To" value={destination.label} selected={destination.selected}

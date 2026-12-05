@@ -1390,6 +1390,14 @@ def calculate_route(request: RouteRequest) -> dict[str, Any]:
     safest = _serialize_route(
         graph, safest_nodes, request.mode, request.after_dark, request.bad_weather,
     )
+    # Lowest-risk route ignoring the time limit, so the client can say whether more time helps.
+    done, parent = _dijkstra(graph, start, metric=1, target=end)
+    unlimited_nodes: list[NodeId] = [end]
+    while parent[unlimited_nodes[-1]] is not None:
+        unlimited_nodes.append(parent[unlimited_nodes[-1]])  # type: ignore[arg-type]
+    unlimited = _serialize_route(
+        graph, list(reversed(unlimited_nodes)), request.mode, request.after_dark, request.bad_weather,
+    )
     direct_km = _distance_m(
         (request.origin.lat, request.origin.lon),
         (request.destination.lat, request.destination.lon),
@@ -1397,6 +1405,11 @@ def calculate_route(request: RouteRequest) -> dict[str, Any]:
     return {
         "fastest": fastest,
         "safest": safest,
+        "safest_without_limit": {
+            "minutes": unlimited["minutes"],
+            "distance_km": unlimited["distance_km"],
+            "safety_score": unlimited["safety_score"],
+        },
         "sustainability": {
             "co2_saved_kg": round(direct_km * 0.17, 2),
             "calories_burned": round(safest["distance_km"] * (42 if request.mode == "walking" else 32)),
