@@ -1,4 +1,4 @@
-# Better Intersections
+# Allons
 
 A React + Leaflet route-planning demo with a Python/FastAPI backend. It compares a fastest walk/bike route with the lowest estimated-risk route that fits a time budget. Street geometry and tags are fetched from OpenStreetMap (Overpass); place search uses Nominatim.
 
@@ -41,6 +41,12 @@ The Town also publishes [Snow Maintenance Zones](https://services5.arcgis.com/QJ
 Download `/api/planning-report.csv` for intersection-level near-miss counts from the previous 365 days and nearby Town road, trail, sidewalk, and cycling-facility attributes when those GIS layers are cached. It includes rounded intersection coordinates and aggregated counts, but excludes reporter identifiers and individual report timestamps. Only intersections within 50 m of a mapped Town road are included. GIS proximity is context, not evidence that an asset caused a report or that infrastructure is absent when no nearby match is shown.
 
 Near-miss reports are voluntary, unverified, and self-selected. They are community signals for further investigation, not collision records, representative survey results, or a substitute for municipal safety analysis.
+
+## Walk companion and demo
+
+The preset Oakville walking route loads by default, so **Start live walk** is available without enabling Demo mode. Live walking also works for any other planned walking route. Allow browser location access to see route progress and hear safety or sustained-behind-pace alerts. Tracking uses foreground browser location and stops when the walk ends or the route is changed.
+
+Demo mode is available at `/?demo=1`, which loads the preset walk and reveals **Play walk demo** without showing a mode switch in the normal planner. Use **Exit demo** or change the trip to leave demo mode. The replay uses scripted locations, a clearly labeled generated near-miss report, and an accelerated clock so both warning types can be shown quickly. It moves quickly between warnings, slows or holds during their voice sequences, then speeds up again. The generated location/report is not sent to the API, stored, or included in the city report.
 
 ## What the data does not establish
 

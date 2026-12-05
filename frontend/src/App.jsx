@@ -8,11 +8,88 @@ import { CircleMarker, MapContainer, Polyline, TileLayer, Tooltip, useMap, useMa
 // Same origin in production builds (e.g. Vercel serves /api); the local API server in development.
 const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? "http://localhost:8000" : "");
 const OAKVILLE = [43.4443, -79.6666];
+const DEMO_TRIP = {
+  origin: { lat: 43.4443, lon: -79.6666, label: "Oakville Downtown", selected: true },
+  destination: { lat: 43.448, lon: -79.6666, label: "Kerr Street", selected: true },
+  mode: "walking",
+  budget: 30,
+  afterDark: false,
+  badWeather: false,
+};
 const COMPACT_QUERY = "(max-width: 899px)";
 const SAFE_COLOR = "#2f6e53";
 const FAST_COLOR = "#e0705d";
+const EARTH_RADIUS_M = 6_371_000;
+const WALK_ALERT_RADIUS_M = 85;
+const WALK_LOCATION_ACCURACY_M = 75;
 
 const prefersReducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+function distanceMeters(a, b) {
+  const radians = (value) => (value * Math.PI) / 180;
+  const lat1 = radians(a[0]);
+  const lat2 = radians(b[0]);
+  const dLat = lat2 - lat1;
+  const dLon = radians(b[1] - a[1]);
+  const hav = Math.sin(dLat / 2) ** 2 +
+    Math.cos(lat1) * Math.cos(lat2) * Math.sin(dLon / 2) ** 2;
+  return EARTH_RADIUS_M * 2 * Math.atan2(Math.sqrt(hav), Math.sqrt(1 - hav));
+}
+
+function routeMetrics(coordinates = []) {
+  const points = coordinates.map(([lon, lat]) => [lat, lon]);
+  const cumulative = [0];
+  for (let index = 1; index < points.length; index += 1) {
+    cumulative.push(cumulative[index - 1] + distanceMeters(points[index - 1], points[index]));
+  }
+  return { points, cumulative, totalM: cumulative[cumulative.length - 1] || 0 };
+}
+
+function projectOntoRoute(point, metrics) {
+  if (metrics.points.length < 2) {
+    return {
+      progressM: 0,
+      distanceM: metrics.points.length ? distanceMeters(point, metrics.points[0]) : Infinity,
+    };
+  }
+  const metersPerLat = Math.PI * EARTH_RADIUS_M / 180;
+  const metersPerLon = metersPerLat * Math.cos((point[0] * Math.PI) / 180);
+  let bestDistance = Infinity;
+  let progressM = 0;
+  for (let index = 0; index < metrics.points.length - 1; index += 1) {
+    const start = metrics.points[index];
+    const end = metrics.points[index + 1];
+    const x1 = (start[1] - point[1]) * metersPerLon;
+    const y1 = (start[0] - point[0]) * metersPerLat;
+    const x2 = (end[1] - point[1]) * metersPerLon;
+    const y2 = (end[0] - point[0]) * metersPerLat;
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const lengthSquared = dx * dx + dy * dy;
+    const fraction = lengthSquared ? Math.max(0, Math.min(1, -(x1 * dx + y1 * dy) / lengthSquared)) : 0;
+    const distance = Math.hypot(x1 + fraction * dx, y1 + fraction * dy);
+    if (distance < bestDistance) {
+      bestDistance = distance;
+      progressM = metrics.cumulative[index] +
+        (metrics.cumulative[index + 1] - metrics.cumulative[index]) * fraction;
+    }
+  }
+  return { progressM, distanceM: bestDistance };
+}
+
+function pointAtFraction(metrics, fraction) {
+  if (!metrics.points.length) return null;
+  if (metrics.points.length === 1 || !metrics.totalM) return metrics.points[0];
+  const target = metrics.totalM * Math.max(0, Math.min(1, fraction));
+  let index = metrics.cumulative.findIndex((distance, i) => i > 0 && distance >= target);
+  if (index < 0) index = metrics.points.length - 1;
+  const startDistance = metrics.cumulative[index - 1];
+  const segmentLength = metrics.cumulative[index] - startDistance;
+  const t = segmentLength ? (target - startDistance) / segmentLength : 0;
+  const start = metrics.points[index - 1];
+  const end = metrics.points[index];
+  return [start[0] + (end[0] - start[0]) * t, start[1] + (end[1] - start[1]) * t];
+}
 
 function FitRoutes({ routes, origin, destination }) {
   const map = useMap();
@@ -26,7 +103,7 @@ function FitRoutes({ routes, origin, destination }) {
     }
     if (!points.length) return;
     // On wide screens the results card covers the bottom-left of the map; leave room for it.
-    const bottom = routes.length && !window.matchMedia(COMPACT_QUERY).matches ? 320 : 32;
+    const bottom = routes.length && !window.matchMedia(COMPACT_QUERY).matches ? 470 : 32;
     map.fitBounds(points, { paddingTopLeft: [32, 32], paddingBottomRight: [32, bottom], maxZoom: 16 });
   }, [map, routes, origin, destination]);
   return null;
@@ -205,6 +282,13 @@ function googleMapsUrl(route, origin, destination, mode) {
 
 function readSharedTrip() {
   const params = new URLSearchParams(window.location.search);
+  if (params.get("demo") === "1" || !params.toString()) {
+    return {
+      ...DEMO_TRIP,
+      origin: { ...DEMO_TRIP.origin },
+      destination: { ...DEMO_TRIP.destination },
+    };
+  }
   const point = (prefix) => {
     const latText = params.get(`${prefix}Lat`);
     const lonText = params.get(`${prefix}Lon`);
@@ -254,6 +338,9 @@ export default function App() {
   const [origin, setOrigin] = useState(initialTrip.origin);
   const [destination, setDestination] = useState(initialTrip.destination);
   const [mode, setMode] = useState(initialTrip.mode);
+  const [demoMode, setDemoMode] = useState(
+    () => new URLSearchParams(window.location.search).get("demo") === "1",
+  );
   const [budget, setBudget] = useState(initialTrip.budget);
   const [afterDark, setAfterDark] = useState(initialTrip.afterDark);
   const [badWeather, setBadWeather] = useState(initialTrip.badWeather);
@@ -266,6 +353,14 @@ export default function App() {
   const [toast, setToast] = useState(null);
   const [nearMissVersion, setNearMissVersion] = useState(0);
   const toastTimer = useRef();
+  const [walk, setWalk] = useState(null);
+  const [walkError, setWalkError] = useState("");
+  const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const walkRef = useRef(null);
+  const walkControlsRef = useRef(null);
+  const watchId = useRef(null);
+  const replayTimer = useRef(null);
+  const voiceEnabledRef = useRef(true);
 
   const runRoute = async () => {
     if (!ready) return;
@@ -286,10 +381,6 @@ export default function App() {
       if (isStale()) return;
       if (!response.ok) throw new Error(data.detail || "Could not calculate routes.");
       setRoutes(data);
-      if (window.matchMedia(COMPACT_QUERY).matches) {
-        // On phones the map sits above the form; bring it back into view to show the result.
-        window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? "auto" : "smooth" });
-      }
     } catch (reason) {
       if (isStale()) return;
       setError(reason.message || "Could not reach the routing service.");
@@ -311,8 +402,288 @@ export default function App() {
     return () => clearTimeout(debounce.current);
   }, [ready, origin.lat, origin.lon, destination.lat, destination.lon, mode, afterDark, badWeather, budget]);
 
+  useEffect(() => {
+    if (!routes || loading || !window.matchMedia(COMPACT_QUERY).matches) return;
+    if (mode === "walking") {
+      walkControlsRef.current?.scrollIntoView({
+        block: "start",
+        behavior: "auto",
+      });
+    } else {
+      window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? "auto" : "smooth" });
+    }
+  }, [routes, loading, mode]);
+
   const routeLines = useMemo(() => routes ? [routes.fastest, routes.safest] : [], [routes]);
+  const walkMetrics = useMemo(() => routeMetrics(routes?.safest?.coordinates), [routes]);
   const extraMinutes = routes ? Math.max(0, routes.safest.minutes - routes.fastest.minutes) : 0;
+  const publishWalk = (active) => {
+    setWalk({
+      mode: active.mode,
+      position: active.position,
+      demoAlert: active.mode === "demo" ? active.alerts[0] : null,
+      progressFraction: active.metrics.totalM
+        ? Math.min(1, active.progressM / active.metrics.totalM)
+        : 0,
+      elapsedMinutes: Math.floor(Math.max(0, active.lastTimestamp - active.startedAt) / 60_000),
+      message: active.message,
+      messageKind: active.messageKind,
+      completed: active.completed,
+    });
+  };
+  const announceWalk = (message, kind = "info", afterSpeech) => {
+    const active = walkRef.current;
+    if (!active) return;
+    active.message = message;
+    active.messageKind = kind;
+    publishWalk(active);
+    if (!voiceEnabledRef.current || !("speechSynthesis" in window)) {
+      if (afterSpeech) {
+        active.safetyResumeTimer = setTimeout(afterSpeech, 1_800);
+      }
+      return;
+    }
+    if (voiceEnabledRef.current && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+      const utterance = new SpeechSynthesisUtterance(message);
+      utterance.rate = 0.95;
+      if (afterSpeech) {
+        let resumed = false;
+        const resume = () => {
+          if (resumed) return;
+          resumed = true;
+          clearTimeout(active.safetyResumeTimer);
+          active.safetyResumeTimer = null;
+          afterSpeech();
+        };
+        active.safetyResumeTimer = setTimeout(resume, 7_000);
+        utterance.onend = resume;
+        utterance.onerror = resume;
+      }
+      window.speechSynthesis.speak(utterance);
+    }
+  };
+  const updateWalkPosition = (point, timestamp, accuracy = 0) => {
+    const active = walkRef.current;
+    if (!active) return;
+    if (accuracy > WALK_LOCATION_ACCURACY_M) {
+      if (!active.accuracyWarning) {
+        active.accuracyWarning = true;
+        announceWalk("GPS accuracy is low. Waiting for a clearer location fix.");
+      }
+      return;
+    }
+    active.accuracyWarning = false;
+    active.lastTimestamp = timestamp;
+    active.position = point;
+    const match = projectOntoRoute(point, active.metrics);
+    active.progressM = Math.max(
+      active.progressM,
+      Math.min(active.metrics.totalM, match.progressM),
+    );
+    const fraction = active.metrics.totalM ? active.progressM / active.metrics.totalM : 0;
+    const elapsedMinutes = Math.max(0, (timestamp - active.startedAt) / 60_000);
+    let message;
+    let messageKind = "info";
+    const alertRadius = active.mode === "demo" ? 10 : WALK_ALERT_RADIUS_M;
+    for (const alert of active.alerts) {
+      const key = `${alert.lat.toFixed(5)},${alert.lon.toFixed(5)}`;
+      if (!active.alerted.has(key) && distanceMeters(point, [alert.lat, alert.lon]) <= alertRadius) {
+        active.alerted.add(key);
+        message = "A community near-miss report is nearby. Use extra caution here.";
+        messageKind = "safety";
+        if (active.mode === "demo") {
+          active.paused = true;
+          active.behindSince = null;
+        }
+        break;
+      }
+    }
+    if (!message && !active.paceAlerted && match.distanceM <= WALK_ALERT_RADIUS_M && fraction >= 0.2) {
+      const projectedMinutes = elapsedMinutes / fraction;
+      if (projectedMinutes > active.routeMinutes + 3) {
+        active.behindSince ??= Date.now();
+        if (Date.now() - active.behindSince >= 8_000) {
+          active.paceAlerted = true;
+          const delay = Math.ceil(projectedMinutes - active.routeMinutes);
+          message = active.mode === "demo"
+            ? "You're falling behind your planned arrival time. No need to hurry; continue at a comfortable pace."
+            : `You're falling behind your planned arrival time by about ${delay} minutes. No need to hurry; continue at a comfortable pace.`;
+          messageKind = "pace";
+          if (active.mode === "demo") {
+            active.behindSince = null;
+            active.phase = "pace-warning";
+            active.phaseFrom = fraction;
+            active.phaseTo = 1;
+            active.phaseStarted = performance.now();
+            active.phaseDuration = Math.max(
+              2_000,
+              14_000 * (1 - fraction) / (1 - 0.28) * 4,
+            );
+          }
+        }
+      } else {
+        active.behindSince = null;
+      }
+    } else if (match.distanceM > WALK_ALERT_RADIUS_M || fraction < 0.2) {
+      active.behindSince = null;
+    }
+    if (message) {
+      const afterSpeech = active.mode === "demo" &&
+        (messageKind === "safety" || messageKind === "pace")
+        ? active.resumeDemo
+        : undefined;
+      announceWalk(message, messageKind, afterSpeech);
+    }
+    else publishWalk(active);
+  };
+  const stopWalk = () => {
+    if (watchId.current !== null && "geolocation" in navigator) {
+      navigator.geolocation.clearWatch(watchId.current);
+      watchId.current = null;
+    }
+    clearTimeout(walkRef.current?.safetyResumeTimer);
+    clearTimeout(replayTimer.current);
+    replayTimer.current = null;
+    walkRef.current = null;
+    setWalk(null);
+    setWalkError("");
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  };
+  const startLiveWalk = () => {
+    if (!routes?.safest || !walkMetrics.totalM) return;
+    if (!("geolocation" in navigator)) {
+      setWalkError("This browser does not support location tracking.");
+      return;
+    }
+    setWalkError("");
+    const startedAt = Date.now();
+    const active = {
+      mode: "live",
+      startedAt,
+      lastTimestamp: startedAt,
+      metrics: walkMetrics,
+      routeMinutes: routes.safest.minutes,
+      alerts: routes.safest.near_miss_alerts || [],
+      alerted: new Set(),
+      progressM: 0,
+      position: null,
+      behindSince: null,
+      paceAlerted: false,
+      message: "Walk started. Location stays on while this screen is open.",
+      messageKind: "info",
+    };
+    walkRef.current = active;
+    publishWalk(active);
+    announceWalk(active.message);
+    watchId.current = navigator.geolocation.watchPosition(
+      ({ coords, timestamp }) => updateWalkPosition(
+        [coords.latitude, coords.longitude],
+        timestamp || Date.now(),
+        coords.accuracy,
+      ),
+      () => announceWalk("Location is unavailable. Check your location permission and signal.", "error"),
+      { enableHighAccuracy: true, maximumAge: 2_000, timeout: 15_000 },
+    );
+  };
+  const startDemoWalk = () => {
+    if (!routes?.safest || !walkMetrics.totalM) return;
+    stopWalk();
+    const startedAt = Date.now();
+    const startedPerf = performance.now();
+    const samplePoint = pointAtFraction(walkMetrics, 0.28);
+    const active = {
+      mode: "demo",
+      startedAt,
+      lastTimestamp: startedAt,
+      metrics: walkMetrics,
+      routeMinutes: routes.safest.minutes,
+      alerts: samplePoint ? [{ lat: samplePoint[0], lon: samplePoint[1], reports: 2 }] : [],
+      alerted: new Set(),
+      progressM: 0,
+      position: null,
+      behindSince: null,
+      paceAlerted: false,
+      message: "Walk started. I'll keep you updated about nearby reports and your estimated arrival.",
+      messageKind: "info",
+      completed: false,
+      phase: "approach",
+      phaseFrom: 0,
+      phaseTo: 0.28,
+      phaseStarted: startedPerf,
+      phaseDuration: 8_000,
+      startedPerf,
+      lastFrameAt: 0,
+      paused: false,
+    };
+    active.resumeDemo = () => {
+      if (walkRef.current !== active || (!active.paused && active.phase !== "pace-warning")) return;
+      active.paused = false;
+      active.phase = "exit";
+      active.phaseFrom = active.metrics.totalM
+        ? Math.min(1, active.progressM / active.metrics.totalM)
+        : 0.28;
+      active.phaseTo = 1;
+      active.phaseStarted = performance.now();
+      active.phaseDuration = Math.max(1_500, 14_000 * (1 - active.phaseFrom) / (1 - 0.28));
+      active.lastFrameAt = 0;
+      replayTimer.current = setTimeout(animate, 0);
+    };
+    walkRef.current = active;
+    publishWalk(active);
+    announceWalk(active.message);
+    const easeInOut = (value) => value < 0.5
+      ? 4 * value ** 3
+      : 1 - ((-2 * value + 2) ** 3) / 2;
+    const animate = () => {
+      replayTimer.current = null;
+      if (walkRef.current !== active || active.paused) return;
+      const now = performance.now();
+      if (now - active.lastFrameAt < 1000 / 30) {
+        replayTimer.current = setTimeout(animate, 1000 / 30);
+        return;
+      }
+      active.lastFrameAt = now;
+      const phaseProgress = Math.min(1, (now - active.phaseStarted) / active.phaseDuration);
+      const easing = active.phase === "approach"
+        ? easeInOut(phaseProgress)
+        : active.phase === "pace-warning" ? phaseProgress : phaseProgress ** 3;
+      const fraction = active.phaseFrom + (active.phaseTo - active.phaseFrom) * easing;
+      const point = pointAtFraction(walkMetrics, fraction);
+      updateWalkPosition(point, startedAt + (now - startedPerf) * 180);
+      if (active.paused) {
+        return;
+      }
+      if (phaseProgress >= 1) {
+        if (active.phase === "approach") {
+          active.phase = "exit";
+          active.phaseFrom = 0.28;
+          active.phaseTo = 1;
+          active.phaseStarted = now;
+          active.phaseDuration = 14_000;
+        } else {
+          active.completed = true;
+          if (!active.paceAlerted) {
+            active.message = "Walk complete.";
+            active.messageKind = "info";
+          }
+          publishWalk(active);
+          return;
+        }
+      }
+      replayTimer.current = setTimeout(animate, 1000 / 30);
+    };
+    updateWalkPosition(pointAtFraction(walkMetrics, 0), startedAt);
+    replayTimer.current = setTimeout(animate, 0);
+  };
+  useEffect(() => () => {
+    if (watchId.current !== null && "geolocation" in navigator) {
+      navigator.geolocation.clearWatch(watchId.current);
+    }
+    clearTimeout(walkRef.current?.safetyResumeTimer);
+    clearTimeout(replayTimer.current);
+    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  }, []);
   const showToast = (next) => {
     clearTimeout(toastTimer.current);
     setToast(next);
@@ -422,21 +793,34 @@ export default function App() {
 
   const resetResults = () => {
     latestRequest.current += 1; // Drop any response still in flight for the old inputs.
+    stopWalk();
     setRoutes(null);
     setLoading(false);
   };
+  const exitDemoMode = () => {
+    if (walkRef.current?.mode === "demo") stopWalk();
+    setDemoMode(false);
+    const url = new URL(window.location.href);
+    if (url.searchParams.has("demo")) {
+      url.searchParams.delete("demo");
+      window.history.replaceState(null, "", url);
+    }
+  };
   const editPlace = (setter, text) => {
     setter({ label: text, selected: false });
+    exitDemoMode();
     resetResults();
     setError("");
   };
   const selectPlace = (setter, place) => {
     setter({ ...place, selected: true });
+    exitDemoMode();
     resetResults();
     setError("");
   };
   const changeOption = (apply) => {
     apply();
+    exitDemoMode();
     resetResults();
     setError("");
   };
@@ -445,9 +829,9 @@ export default function App() {
   return (
     <div className="app">
       <header className="topbar">
-        <a className="brand" href="/" aria-label="Better Intersections home">
+        <a className="brand" href="/" aria-label="Allons home">
           <span className="brand-mark" aria-hidden="true"><Navigation size={16} fill="currentColor" /></span>
-          Better Intersections
+          Allons
         </a>
         <span className="topbar-area">Oakville, Ontario</span>
       </header>
@@ -459,6 +843,14 @@ export default function App() {
             <FitRoutes routes={routeLines} origin={origin} destination={destination} />
             {routes?.fastest && <Polyline positions={routes.fastest.coordinates.map(([lon, lat]) => [lat, lon])} pathOptions={{ color: FAST_COLOR, weight: 5, opacity: 0.85, dashArray: "8 10", lineCap: "round" }} />}
             {routes?.safest && <Polyline positions={routes.safest.coordinates.map(([lon, lat]) => [lat, lon])} pathOptions={{ color: SAFE_COLOR, weight: 6, opacity: 0.95, lineCap: "round" }} />}
+            {walk?.demoAlert && <CircleMarker center={[walk.demoAlert.lat, walk.demoAlert.lon]} radius={9}
+              pathOptions={{ color: "#fff", weight: 2, fillColor: "#b8503d", fillOpacity: 0.95 }}>
+              <Tooltip direction="top">Simulated report</Tooltip>
+            </CircleMarker>}
+            {walk?.position && <CircleMarker center={walk.position} radius={8}
+              pathOptions={{ color: "#fff", weight: 3, fillColor: "#2866b2", fillOpacity: 1 }}>
+              <Tooltip direction="top">Your location</Tooltip>
+            </CircleMarker>}
             {origin.selected && <CircleMarker center={[origin.lat, origin.lon]} radius={8} pathOptions={{ color: "#fff", weight: 3, fillColor: SAFE_COLOR, fillOpacity: 1 }} />}
             {destination.selected && <CircleMarker center={[destination.lat, destination.lon]} radius={8} pathOptions={{ color: "#fff", weight: 3, fillColor: FAST_COLOR, fillOpacity: 1 }} />}
             <NearMissLayer refreshKey={nearMissVersion} />
@@ -480,11 +872,11 @@ export default function App() {
           )}
           {loading && <div className="map-status" role="status"><span className="loader" aria-hidden="true" /> Finding routes…</div>}
           {routes && (
-            <section className="results" aria-label="Route results" aria-live="polite">
+            <section className="results" aria-label="Route results">
               <RouteRow kind="safe" title="Safer route" route={routes.safest}
                 extra={extraMinutes ? `+${extraMinutes} min` : "no extra time"} />
               <RouteRow kind="fast" title="Fastest route" route={routes.fastest} />
-              <p className="results-foot">{resultsNote(routes, budget)}</p>
+              <p className="results-foot" aria-live="polite">{resultsNote(routes, budget)}</p>
               <a className="maps-link" href={googleMapsUrl(routes.safest, origin, destination, mode)}
                 target="_blank" rel="noopener noreferrer">
                 <ExternalLink size={16} aria-hidden="true" /> Open safer route in Google Maps
@@ -502,13 +894,69 @@ export default function App() {
             <p>Trails and quiet streets first, big roads last, within your time limit.</p>
           </div>
 
+          {demoMode && (
+            <div className="demo-mode-control">
+              <p className="hint">
+                Preset Oakville walk loaded.{" "}
+                <button type="button" className="text-button" onClick={exitDemoMode}>Exit demo</button>
+              </p>
+            </div>
+          )}
+
+          {routes && mode === "walking" && <section className="walk-controls" ref={walkControlsRef} aria-label="Walk companion">
+            {walk ? (
+              <div className={`walk-panel ${walk.mode === "demo" ? "walk-panel-demo" : ""}`}>
+                <div className="walk-panel-heading">
+                  <strong>{walk.mode === "demo" ? "DEMO WALK" : "LIVE WALK"}</strong>
+                  <button type="button" className="text-button" onClick={() => {
+                    const enabled = !voiceEnabled;
+                    voiceEnabledRef.current = enabled;
+                    setVoiceEnabled(enabled);
+                    if (!enabled) {
+                      if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+                      walkRef.current?.resumeDemo?.();
+                    }
+                  }}>{voiceEnabled ? "Mute voice" : "Enable voice"}</button>
+                </div>
+                {walk.mode === "demo" && (
+                  <p className="walk-demo-note">Simulated GPS and accelerated time; nothing is saved.</p>
+                )}
+                <p className={`walk-message ${walk.messageKind === "safety" ? "walk-message-safety" : ""} ${walk.messageKind === "pace" ? "walk-message-pace" : ""}`}
+                  role="status" aria-live="polite">{walk.message}</p>
+                <progress className="walk-progress" value={walk.progressFraction} max="1" aria-label="Walk route progress" />
+                <div className="walk-progress-label">
+                  <span>{Math.round(walk.progressFraction * 100)}% complete</span>
+                  <span>{walk.mode === "demo" ? "Simulated" : "Elapsed"}: {walk.elapsedMinutes} min</span>
+                </div>
+                <button type="button" className="walk-stop" onClick={stopWalk}>
+                  {walk.mode === "demo" && walk.completed ? "Close demo" : "End walk"}
+                </button>
+              </div>
+            ) : (
+              <div className="walk-launch">
+                <p>
+                  {routes.safest.near_miss_alerts?.length
+                    ? `${routes.safest.near_miss_alerts.length} community-reported near-miss location${routes.safest.near_miss_alerts.length === 1 ? "" : "s"} on this route.`
+                    : "No reported near misses detected along this route; report coverage may be incomplete."}
+                  {" "}Pace alerts are based on the route estimate and never ask you to hurry.
+                </p>
+                {walkError && <p className="walk-error" role="alert">{walkError}</p>}
+                <div className="walk-launch-actions">
+                  <button type="button" className="walk-start" onClick={startLiveWalk}>Start live walk</button>
+                  {demoMode && <button type="button" className="walk-demo-button" onClick={startDemoWalk}>Play walk demo</button>}
+                </div>
+                {demoMode && <span className="walk-demo-note">Demo location and report are simulated; nothing is saved.</span>}
+              </div>
+            )}
+          </section>}
+
           <form className="planner-form" onSubmit={(event) => event.preventDefault()}>
             <div className="places">
               <PlaceField id="origin" label="From" value={origin.label} selected={origin.selected}
                 icon={<span className="start-dot" />} placeholder="Search a place or address"
                 onChange={(text) => editPlace(setOrigin, text)} onSelect={(place) => selectPlace(setOrigin, place)} />
               <button type="button" className="icon-button swap-button" aria-label="Swap start and destination"
-                onClick={() => { setOrigin(destination); setDestination(origin); resetResults(); }}>
+                onClick={() => { exitDemoMode(); setOrigin(destination); setDestination(origin); resetResults(); }}>
                 <ArrowDownUp size={18} />
               </button>
               <PlaceField id="destination" label="To" value={destination.label} selected={destination.selected}
@@ -534,7 +982,7 @@ export default function App() {
                 <output htmlFor="budget">{budget} min</output>
               </div>
               <input id="budget" type="range" min="10" max="60" step="1" value={budget}
-                onChange={(event) => setBudget(Number(event.target.value))}
+                onChange={(event) => { exitDemoMode(); setBudget(Number(event.target.value)); }}
                 style={{ "--progress": `${((budget - 10) / 50) * 100}%` }} />
               <div className="range-labels" aria-hidden="true"><span>10 min</span><span>60 min</span></div>
             </div>
@@ -601,7 +1049,7 @@ export default function App() {
             <a href={`${API}/api/planning-report.csv`}>
               Download community safety report for planners (CSV)
             </a>
-            {" "}· Community reports are unverified and self-selected.
+            {" "}· Community reports are voluntary and self-selected; coverage may be incomplete.
           </p>
         </aside>
       </main>

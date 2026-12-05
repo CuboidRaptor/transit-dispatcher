@@ -752,6 +752,21 @@ class NearMissTests(unittest.TestCase):
         through_reported = main._serialize_route(graph, before, "walking", False, False)["safety_score"]
         self.assertLess(through_reported, avoided_score)
 
+    def test_serialized_route_includes_only_its_near_miss_reports(self):
+        graph = self.twin_streets()
+        west = graph.nodes["w"]["point"]
+        east = graph.nodes["x"]["point"]
+        self.store.add(*west, "client-a")
+        self.store.add(*west, "client-b")
+        self.store.add(*east, "client-c")
+
+        route = main._serialize_route(graph, ["s", "w", "e"], "walking", False, False)
+
+        self.assertEqual(
+            route["near_miss_alerts"],
+            [{"lat": west[0], "lon": west[1], "reports": 2}],
+        )
+
     def test_report_api_snaps_to_nearest_intersection(self):
         graph = self.twin_streets()
         request = SimpleNamespace(client=SimpleNamespace(host="198.51.100.4"))

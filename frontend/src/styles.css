@@ -390,6 +390,122 @@ a {
   font-size: 0.8667rem;
 }
 
+.walk-controls {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line);
+}
+
+.walk-launch p {
+  margin: 0 0 10px;
+  color: var(--ink-2);
+  font-size: 0.8667rem;
+}
+
+.walk-launch-actions {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 8px;
+}
+
+.walk-start,
+.walk-demo-button,
+.walk-stop {
+  min-height: 40px;
+  padding: 6px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  font-size: 0.8667rem;
+  font-weight: 600;
+}
+
+.walk-start {
+  border-color: var(--brand);
+  background: var(--brand);
+  color: #fff;
+}
+
+.walk-demo-button {
+  background: var(--fair-soft);
+  color: var(--ink-2);
+}
+
+.walk-demo-note {
+  display: block;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.walk-error {
+  color: var(--danger) !important;
+}
+
+.walk-panel {
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-muted);
+}
+
+.walk-panel-demo {
+  border-color: #e6ca82;
+  background: #fffaed;
+}
+
+.walk-panel-heading,
+.walk-progress-label {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.walk-panel-heading strong {
+  color: var(--brand);
+  font-size: 0.8rem;
+  letter-spacing: 0.04em;
+}
+
+.walk-message {
+  margin: 8px 0;
+  color: var(--ink-2);
+  font-size: 0.8667rem;
+}
+
+.walk-message-safety,
+.walk-message-pace {
+  font-weight: 600;
+}
+
+.walk-message-safety {
+  color: var(--danger);
+}
+
+.walk-message-pace {
+  color: var(--fair);
+}
+
+.walk-progress {
+  display: block;
+  width: 100%;
+  height: 8px;
+  accent-color: var(--brand);
+}
+
+.walk-progress-label {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.walk-stop {
+  width: 100%;
+  margin-top: 10px;
+  background: var(--surface);
+  color: var(--ink-2);
+}
+
 /* Planner ------------------------------------------------------------------ */
 
 .planner {
@@ -409,6 +525,15 @@ a {
 .planner-intro p {
   margin: 6px 0 0;
   color: var(--muted);
+}
+
+.demo-mode-control {
+  margin-top: 16px;
+  scroll-margin-top: calc(var(--topbar-height) + 12px);
+}
+
+.demo-mode-control .hint {
+  margin-top: 6px;
 }
 
 .planner-form {

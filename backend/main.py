@@ -38,7 +38,7 @@ async def _lifespan(_: FastAPI):
     yield
 
 
-app = FastAPI(title="Better Intersections API", version="1.0.0", lifespan=_lifespan)
+app = FastAPI(title="Allons API", version="1.0.0", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv(
@@ -144,14 +144,18 @@ class _NearMissIndex:
 
     cell = 0.0005
 
-    def __init__(self, zones: dict[tuple[float, float], float]) -> None:
-        self.grid: dict[tuple[int, int], list[tuple[tuple[float, float], float]]] = defaultdict(list)
-        for center, risk in zones.items():
+    def __init__(self, zones: dict[tuple[float, float], tuple[float, int]]) -> None:
+        self.grid: dict[
+            tuple[int, int], list[tuple[tuple[float, float], float, int]]
+        ] = defaultdict(list)
+        for center, (risk, reports) in zones.items():
             self.grid[(math.floor(center[0] / self.cell), math.floor(center[1] / self.cell))].append(
-                (center, risk)
+                (center, risk, reports)
             )
 
-    def zone_at(self, point: tuple[float, float]) -> tuple[tuple[float, float], float] | None:
+    def zone_at(
+        self, point: tuple[float, float]
+    ) -> tuple[tuple[float, float], float, int] | None:
         if not self.grid:
             return None
         row, col = math.floor(point[0] / self.cell), math.floor(point[1] / self.cell)
@@ -159,10 +163,10 @@ class _NearMissIndex:
         best_distance = NEAR_MISS_ZONE_M
         for d_row in (-1, 0, 1):
             for d_col in (-1, 0, 1):
-                for center, risk in self.grid.get((row + d_row, col + d_col), ()):
+                for center, risk, reports in self.grid.get((row + d_row, col + d_col), ()):
                     distance = _distance_m(center, point)
                     if distance <= best_distance:
-                        best, best_distance = (center, risk), distance
+                        best, best_distance = (center, risk, reports), distance
         return best
 
 
@@ -226,10 +230,10 @@ class NearMissStore:
         now = time.time() if now is None else now
         cutoff = now - window_days * 86_400
         with self.lock, self._transaction() as connection:
-            rows = connection.execute(
+            rows = connection.query(
                 "SELECT lat, lon FROM near_misses WHERE created_at >= ? AND created_at <= ?",
                 (cutoff, now),
-            ).fetchall()
+            )
         counts: dict[tuple[float, float], int] = defaultdict(int)
         for lat, lon in rows:
             counts[(lat, lon)] += 1
@@ -245,7 +249,10 @@ class NearMissStore:
         cached = self._index
         if cached and time.monotonic() - cached[0] < 60:
             return cached[1]
-        index = _NearMissIndex({center: zone["risk"] for center, zone in self.zones().items()})
+        index = _NearMissIndex({
+            center: (zone["risk"], int(zone["count"]))
+            for center, zone in self.zones().items()
+        })
         self._index = (time.monotonic(), index)
         return index
 
@@ -1186,7 +1193,7 @@ class _RoutingView:
         self._big_road_cache: dict[NodeId, tuple[int, float]] = graph.graph.setdefault("_big_road_cache", {})
         # Reports can change between requests, so near-miss zones are resolved per request.
         self._near_miss_index = NEAR_MISSES.zone_index()
-        self._zones: dict[NodeId, tuple[tuple[float, float], float] | None] = {}
+        self._zones: dict[NodeId, tuple[tuple[float, float], float, int] | None] = {}
         self._metrics: dict[tuple[NodeId, NodeId], tuple[float, float]] = {}
 
     def __contains__(self, node: NodeId) -> bool:
@@ -1195,7 +1202,7 @@ class _RoutingView:
     def node_data(self, node: NodeId) -> dict[str, Any]:
         return self.extra_nodes[node] if node in self.extra_nodes else self.graph.nodes[node]
 
-    def zone(self, node: NodeId) -> tuple[tuple[float, float], float] | None:
+    def zone(self, node: NodeId) -> tuple[tuple[float, float], float, int] | None:
         if node not in self._zones:
             self._zones[node] = self._near_miss_index.zone_at(self.node_data(node)["point"])
         return self._zones[node]
@@ -1680,11 +1687,21 @@ def _serialize_route(
         [view.node_data(node)["point"][1], view.node_data(node)["point"][0]]
         for node in path
     ]
+    near_miss_alerts = {}
+    for node in path:
+        zone = view.zone(node)
+        if zone is not None:
+            center, _, reports = zone
+            near_miss_alerts[center] = reports
     return {
         "coordinates": coordinates,
         "distance_km": round(distance / 1000, 2),
         "minutes": math.ceil(minutes),
         "safety_score": score,
+        "near_miss_alerts": [
+            {"lat": lat, "lon": lon, "reports": reports}
+            for (lat, lon), reports in sorted(near_miss_alerts.items())
+        ],
     }
 
 
