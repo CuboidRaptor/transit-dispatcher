@@ -753,6 +753,7 @@ class _RoutingView:
         self._cost_cache: dict[tuple[NodeId, NodeId], tuple[float, float]] = cost_caches.setdefault(
             (mode, after_dark, bad_weather), {}
         )
+        self._node_risk_cache: dict[NodeId, float] = graph.graph.setdefault("_node_risk_cache", {})
         self._metrics: dict[tuple[NodeId, NodeId], tuple[float, float]] = {}
 
     def __contains__(self, node: NodeId) -> bool:
@@ -761,11 +762,13 @@ class _RoutingView:
     def node_data(self, node: NodeId) -> dict[str, Any]:
         return self.extra_nodes[node] if node in self.extra_nodes else self.graph.nodes[node]
 
-    def degree(self, node: NodeId) -> int:
-        base = self.graph.degree[node] if node in self.graph else 0
-        if self.directed:
-            return base + len(self.extra_succ.get(node, ())) + len(self.extra_pred.get(node, ()))
-        return base + len(self.extra_succ.get(node, ()))
+    def node_risk(self, node: NodeId) -> float:
+        # Overlay nodes and connectors are ignored by _node_risk, so the base value is reusable.
+        cached = self._node_risk_cache.get(node)
+        if cached is None:
+            cached = _node_risk(self.graph, node)
+            self._node_risk_cache[node] = cached
+        return cached
 
     def neighbors(self, node: NodeId) -> list[NodeId]:
         base = list(self.graph.adj[node]) if node in self.graph else []
@@ -800,7 +803,7 @@ class _RoutingView:
                 self._cost_cache[key] = cost
         risk_factor, speed_kmh = cost
         distance = data["length"]
-        risk = distance / 1000 * risk_factor + _node_risk(self.node_data(end), self.degree(end))
+        risk = distance / 1000 * risk_factor + self.node_risk(end)
         minutes = distance / (speed_kmh * 1000 / 60)
         result = (minutes, risk)
         self._metrics[key] = result
@@ -850,6 +853,59 @@ def _dijkstra(
     return done, parent
 
 
+ARTERIAL_ROADS = {"primary", "primary_link", "secondary", "secondary_link", "trunk", "trunk_link"}
+COLLECTOR_ROADS = {"tertiary", "tertiary_link"}
+PATH_ROADS = {"path", "footway", "pedestrian", "track", "cycleway", "steps"}
+CITY_TRAIL_TYPES = {"Multi-use", "Park Walkway", "Woodland Trail", "Crosstown or Corridor", "Accessway"}
+CITY_BIKE_TRAIL_TYPES = {"Multi-use", "Crosstown or Corridor"}
+ON_ROAD_BIKE_FACILITIES = {"Bike Lane", "Buffered Bike Lane", "Paved Shoulder", "Sharrow", "Signed Route"}
+# Risk per km by road class: trails < sidewalks < residential < collector < arterial.
+ROAD_CLASS_RISK = {"local": 0.6, "collector": 1.0, "arterial": 1.6}
+# Bike facilities scale the road's risk, so a lane on an arterial still ranks below a trail.
+BIKE_FACILITY_FACTOR = {
+    "Buffered Bike Lane": 0.45,
+    "Bike Lane": 0.6,
+    "Paved Shoulder": 0.8,
+    "Sharrow": 0.9,
+    "Signed Route": 0.9,
+}
+# Intersection risk by the largest road class meeting there (path, local, collector, arterial).
+INTERSECTION_RISK = (0.005, 0.04, 0.10, 0.30)
+
+
+def _speed_limit(tags: dict[str, Any]) -> int | None:
+    local = tags.get("oakville:speed_limit")
+    value = local if local is not None else str(tags.get("maxspeed", "")).rstrip(" km/h")
+    return int(value) if str(value).isdigit() else None
+
+
+def _many_lanes(tags: dict[str, Any]) -> bool:
+    lanes = str(tags.get("lanes", ""))
+    return lanes.isdigit() and int(lanes) >= 4
+
+
+def _on_road_bike_facility(tags: dict[str, Any]) -> bool:
+    # City cycling-facility edges carry highway=cycleway but are painted lanes on a road.
+    return (
+        tags.get("oakville:cycle_facility") in ON_ROAD_BIKE_FACILITIES
+        and not tags.get("oakville:trail_asset_type")
+    )
+
+
+def _road_class(tags: dict[str, Any]) -> str:
+    road = tags.get("highway", "")
+    speed_limit = _speed_limit(tags)
+    if tags.get("oakville:trail_asset_type") in CITY_TRAIL_TYPES:
+        return "path"
+    if road in PATH_ROADS and not _on_road_bike_facility(tags):
+        return "path"
+    if road in ARTERIAL_ROADS or (speed_limit or 0) >= 60 or _many_lanes(tags):
+        return "arterial"
+    if road in COLLECTOR_ROADS or _on_road_bike_facility(tags):
+        return "collector"
+    return "local"
+
+
 def _edge_cost(
     data: dict[str, Any], mode: str, after_dark: bool, bad_weather: bool
 ) -> tuple[float, float]:
@@ -865,40 +921,35 @@ def _edge_cost(
         "cycleway:buffer"
     ) == "yes"
     city_trail_type = tags.get("oakville:trail_asset_type", "")
-    city_trail = city_trail_type in {
-        "Multi-use",
-        "Park Walkway",
-        "Woodland Trail",
-        "Crosstown or Corridor",
-        "Accessway",
-    }
-    city_bike_trail = city_trail_type in {"Multi-use", "Crosstown or Corridor"}
+    city_bike_trail = city_trail_type in CITY_BIKE_TRAIL_TYPES
     city_cycle_facility = tags.get("oakville:cycle_facility", "")
     city_protected_lane = city_cycle_facility == "Buffered Bike Lane"
-    trail = road in {"path", "footway", "pedestrian", "track"} or city_trail
-    residential = road in {"residential", "living_street", "service", "unclassified"}
-    if mode == "biking" and city_trail and not city_bike_trail:
-        trail = road in {"path", "footway", "pedestrian", "track"}
-    risk = 0.25 if city_bike_trail else 0.30 if trail else 0.38 if city_protected_lane else 0.45 if protected else 0.65 if residential else 1.0
-    if city_cycle_facility == "Bike Lane":
-        risk = min(risk, 0.62)
-    elif city_cycle_facility == "Paved Shoulder":
-        risk = min(risk, 0.76)
-    elif city_cycle_facility in {"Sharrow", "Signed Route"}:
-        risk = min(risk, 0.86)
-    if mode == "walking" and (
-        tags.get("sidewalk") not in {None, "no"} or tags.get("oakville:sidewalk")
-    ):
-        risk *= 0.82
-    local_speed_limit = tags.get("oakville:speed_limit")
-    osm_speed_limit = tags.get("maxspeed", "").rstrip(" km/h")
-    speed_limit = local_speed_limit if local_speed_limit is not None else osm_speed_limit
-    if str(speed_limit).isdigit() and int(speed_limit) >= 60:
-        risk *= 2.0
-    elif road in {"primary", "primary_link", "secondary", "secondary_link"} and not protected:
-        risk *= 1.45
-    if tags.get("lanes", "").isdigit() and int(tags["lanes"]) >= 4 and not protected:
-        risk *= 1.35
+    road_class = _road_class(tags)
+    trail = road_class == "path"
+    sidewalk = road == "footway" and not city_trail_type and (
+        tags.get("footway") == "sidewalk" or bool(tags.get("oakville:sidewalk"))
+    )
+    if trail and mode == "biking" and city_trail_type and not city_bike_trail:
+        risk = 0.30  # Walking-only trail: bikes are walked or share with pedestrians.
+    elif trail and sidewalk:
+        risk = 0.35
+    elif trail:
+        risk = 0.10 if city_bike_trail else 0.15
+    else:
+        risk = ROAD_CLASS_RISK[road_class]
+        if mode == "walking" and (
+            tags.get("sidewalk") not in {None, "no"} or tags.get("oakville:sidewalk")
+        ):
+            risk *= 0.6
+        if mode == "biking":
+            if protected:
+                risk *= 0.45
+            else:
+                risk *= BIKE_FACILITY_FACTOR.get(city_cycle_facility, 1.0)
+        if (_speed_limit(tags) or 0) >= 60:
+            risk *= 1.5
+        if _many_lanes(tags) and not protected:
+            risk *= 1.3
 
     surface = tags.get("oakville:trail_surface") or tags.get("oakville:sidewalk_surface") or tags.get("surface", "")
     paved = surface.lower() in {
@@ -934,13 +985,33 @@ def _edge_cost(
     return risk, speed
 
 
-def _node_risk(node_data: dict[str, Any], degree: int) -> float:
-    tags = node_data.get("tags", {})
-    if tags.get("highway") == "traffic_signals" or tags.get("crossing") in {"traffic_signals", "signals"}:
-        return 0.015
+ROAD_CLASS_RANK = {"path": 0, "local": 1, "collector": 2, "arterial": 3}
+
+
+def _node_risk(graph: nx.Graph, node: NodeId) -> float:
+    """Risk of passing through a node: only real intersections count, scaled by the biggest road there."""
+    if node not in graph:
+        return 0.0
+    tags = graph.nodes[node].get("tags", {})
     if tags.get("bridge") == "yes" or tags.get("tunnel") == "yes":
-        return 0.008
-    return 0.10 if degree >= 4 else 0.035 if degree == 3 else 0.008
+        return 0.0
+    neighbors = set(graph.adj[node])
+    if graph.is_directed():
+        neighbors |= set(graph.pred[node])
+    ranks = []
+    for other in neighbors:
+        edge = graph[node][other] if graph.has_edge(node, other) else graph[other][node]
+        if edge["tags"].get("oakville:network_connector"):
+            continue  # Gap-closing links between features are not streets.
+        ranks.append(ROAD_CLASS_RANK[_road_class(edge["tags"])])
+    if len(ranks) <= 2:
+        return 0.0  # Mid-block point or dead end, not an intersection.
+    risk = INTERSECTION_RISK[max(ranks)]
+    if len(ranks) >= 4:
+        risk *= 1.5
+    if tags.get("highway") == "traffic_signals" or tags.get("crossing") in {"traffic_signals", "signals"}:
+        risk *= 0.4
+    return risk
 
 
 def _edge_metrics(

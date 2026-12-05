@@ -276,7 +276,7 @@ def reference_metrics(graph, path, mode, after_dark, bad_weather):
         edge = graph[a][b]
         risk_factor, speed = main._edge_cost(edge, mode, after_dark, bad_weather)
         minutes += edge["length"] / (speed * 1000 / 60)
-        risk += edge["length"] / 1000 * risk_factor + main._node_risk(graph.nodes[b], graph.degree[b])
+        risk += edge["length"] / 1000 * risk_factor + main._node_risk(graph, b)
     return minutes, risk
 
 
@@ -332,6 +332,84 @@ class PerformanceRefactorTests(unittest.TestCase):
         self.assertEqual(graph.number_of_edges(), edges)
         self.assertNotIn("__route_origin__", graph)
         self.assertLessEqual(result["safest"]["minutes"], request.budget_minutes)
+
+
+class SafetyWeightingTests(unittest.TestCase):
+    EDGES = {
+        "multi-use trail": {"highway": "path", "oakville:trail_asset_type": "Multi-use"},
+        "park path": {"highway": "path", "surface": "asphalt"},
+        "residential": {"highway": "residential"},
+        "collector": {"highway": "tertiary"},
+        "arterial": {"highway": "primary"},
+        "fast wide arterial": {"highway": "primary", "maxspeed": "70", "lanes": "4"},
+    }
+
+    def risk(self, tags, mode):
+        return main._edge_cost({"tags": tags}, mode, False, False)[0]
+
+    def test_edge_risk_prefers_trails_then_residential_then_big_roads(self):
+        for mode in ("walking", "biking"):
+            risks = [self.risk(tags, mode) for tags in self.EDGES.values()]
+            self.assertEqual(risks, sorted(risks), mode)
+            self.assertEqual(len(set(risks)), len(risks), mode)
+
+    def test_sidewalk_ranks_between_trail_and_residential_road(self):
+        sidewalk = self.risk({"highway": "footway", "oakville:sidewalk": "Sidewalk"}, "walking")
+        self.assertLess(self.risk(self.EDGES["park path"], "walking"), sidewalk)
+        self.assertLess(sidewalk, self.risk(self.EDGES["residential"], "walking"))
+
+    def test_bike_lane_on_arterial_is_still_riskier_than_trail_and_residential(self):
+        lane = {"highway": "primary", "oakville:cycle_facility": "Bike Lane"}
+        self.assertLess(self.risk(lane, "biking"), self.risk(self.EDGES["arterial"], "biking"))
+        self.assertGreater(self.risk(lane, "biking"), self.risk(self.EDGES["residential"], "biking"))
+        self.assertGreater(self.risk(lane, "biking"), self.risk(self.EDGES["multi-use trail"], "biking"))
+
+    def star(self, tags_by_arm, centre_tags=None):
+        graph = nx.DiGraph()
+        graph.add_node("c", point=(43.44, -79.67), tags=centre_tags or {})
+        for index, tags in enumerate(tags_by_arm):
+            graph.add_node(index, point=(43.44 + index * 0.001, -79.67), tags={})
+            graph.add_edge("c", index, length=100, tags=tags)
+            graph.add_edge(index, "c", length=100, tags=tags)
+        return graph
+
+    def test_mid_block_points_are_not_intersections(self):
+        road = {"highway": "primary"}
+        self.assertEqual(main._node_risk(self.star([road, road]), "c"), 0.0)
+
+    def test_intersection_risk_scales_with_biggest_road_and_signals_help(self):
+        path, local, arterial = {"highway": "path"}, {"highway": "residential"}, {"highway": "primary"}
+        trail_junction = main._node_risk(self.star([path, path, path]), "c")
+        residential = main._node_risk(self.star([local, local, local, local]), "c")
+        big = main._node_risk(self.star([arterial, arterial, local, local]), "c")
+        signalled = main._node_risk(
+            self.star([arterial, arterial, local, local], {"highway": "traffic_signals"}), "c"
+        )
+        self.assertLess(trail_junction, residential)
+        self.assertLess(residential, big)
+        self.assertLess(signalled, big)
+
+    def test_route_takes_slightly_longer_trail_over_residential_and_arterial(self):
+        graph = nx.DiGraph()
+        points = {"s": (43.440, -79.670), "a": (43.441, -79.670), "t": (43.441, -79.669),
+                  "r": (43.442, -79.670), "e": (43.443, -79.670)}
+        for node, point in points.items():
+            graph.add_node(node, point=point, tags={})
+        legs = [
+            ("s", "a", 600, {"highway": "primary", "maxspeed": "60"}),
+            ("a", "e", 600, {"highway": "primary", "maxspeed": "60"}),
+            ("s", "r", 700, {"highway": "residential"}),
+            ("r", "e", 700, {"highway": "residential"}),
+            ("s", "t", 800, {"highway": "path", "oakville:trail_asset_type": "Multi-use"}),
+            ("t", "e", 800, {"highway": "path", "oakville:trail_asset_type": "Multi-use"}),
+        ]
+        for start, end, length, tags in legs:
+            graph.add_edge(start, end, length=length, tags=tags)
+            graph.add_edge(end, start, length=length, tags=tags)
+
+        self.assertEqual(main._fastest_path(graph, "s", "e", "walking", False, False), ["s", "a", "e"])
+        self.assertEqual(main._safest_path(graph, "s", "e", "walking", False, False, 30), ["s", "t", "e"])
+        self.assertEqual(main._safest_path(graph, "s", "e", "walking", False, False, 19), ["s", "r", "e"])
 
 
 class MapDataCacheTests(unittest.TestCase):
