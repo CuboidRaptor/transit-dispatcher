@@ -142,14 +142,13 @@ a {
 .map-area {
   position: relative;
   isolation: isolate;
-  height: 52svh;
-  min-height: 320px;
   background: var(--surface-muted);
 }
 
 .map {
-  position: absolute;
-  inset: 0;
+  position: relative;
+  height: 52svh;
+  min-height: 320px;
   /* Own stacking context so Leaflet's pane z-indexes (400+) stay below the overlays. */
   z-index: 0;
   background: var(--surface-muted);
@@ -305,17 +304,12 @@ a {
 
 /* Results card over the map */
 
+/* Phones: results sit below the map so the route stays fully visible. */
 .results {
-  position: absolute;
-  left: 12px;
-  right: 12px;
-  bottom: 28px;
-  z-index: var(--z-map-overlay);
-  padding: 6px 14px 10px;
-  border: 1px solid var(--line);
-  border-radius: var(--radius);
+  position: relative;
+  padding: 4px max(16px, env(safe-area-inset-left)) 14px;
+  border-bottom: 1px solid var(--line);
   background: var(--surface);
-  box-shadow: var(--shadow);
   animation: rise 220ms var(--ease-out);
 }
 
@@ -895,15 +889,26 @@ input[type="range"]::-moz-range-thumb {
 
   .map-area {
     flex: 1;
+    min-height: 0;
+  }
+
+  .map {
+    position: absolute;
+    inset: 0;
     height: auto;
     min-height: 0;
   }
 
   .results {
-    right: auto;
-    width: 400px;
+    position: absolute;
+    z-index: var(--z-map-overlay);
     left: 20px;
     bottom: 32px;
+    width: 400px;
+    padding: 6px 14px 10px;
+    border: 1px solid var(--line);
+    border-radius: var(--radius);
+    box-shadow: var(--shadow);
   }
 
   .map-controls {

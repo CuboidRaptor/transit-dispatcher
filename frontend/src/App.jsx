@@ -5,7 +5,8 @@ import {
 } from "lucide-react";
 import { CircleMarker, MapContainer, Polyline, TileLayer, Tooltip, useMap, useMapEvents } from "react-leaflet";
 
-const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
+// Same origin in production builds (e.g. Vercel serves /api); the local API server in development.
+const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? "http://localhost:8000" : "");
 const OAKVILLE = [43.4443, -79.6666];
 const COMPACT_QUERY = "(max-width: 899px)";
 const SAFE_COLOR = "#2f6e53";
@@ -24,8 +25,8 @@ function FitRoutes({ routes, origin, destination }) {
       points.push([origin.lat, origin.lon], [destination.lat, destination.lon]);
     }
     if (!points.length) return;
-    // Leave room for the results card that sits over the bottom of the map.
-    const bottom = routes.length ? 320 : 32;
+    // On wide screens the results card covers the bottom-left of the map; leave room for it.
+    const bottom = routes.length && !window.matchMedia(COMPACT_QUERY).matches ? 320 : 32;
     map.fitBounds(points, { paddingTopLeft: [32, 32], paddingBottomRight: [32, bottom], maxZoom: 16 });
   }, [map, routes, origin, destination]);
   return null;
