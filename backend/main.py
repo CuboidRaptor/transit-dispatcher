@@ -1500,20 +1500,25 @@ def _node_risk(graph: nx.Graph, node: NodeId) -> float:
     risk = INTERSECTION_RISK[max(ranks)]
     if len(ranks) >= 4:
         risk *= 1.5
-    risk *= _control_factor(tags)
+    risk *= _control_factor(tags, intersection=True)
     return risk
 
 
-SIGNAL_CROSSING_FACTOR = 0.4  # Signalised: traffic is stopped for the crossing.
-CROSSOVER_CROSSING_FACTOR = 0.5  # Pedestrian crossover: drivers must yield; often beacons.
+# Share of a big-road crossing's risk left at a control. Tuned by detour length: a light saves
+# 0.9 x (1 - 0.845) = 0.14 on a fast arterial, about 400 m of sidewalk (0.35/km), so routes walk
+# up to ~400 m out of their way to cross at one; crossovers ~330 m.
+SIGNAL_CROSSING_FACTOR = 0.845
+CROSSOVER_CROSSING_FACTOR = 0.87
+SIGNAL_INTERSECTION_FACTOR = 0.4  # Intersection risk itself at a signalised junction.
 CROSSING_CONTROL_RADIUS_M = 30.0  # Town points sit at the intersection centre or crossing.
 
 
-def _control_factor(tags: dict[str, Any]) -> float:
-    """How much of an uncontrolled crossing's risk remains at a node with these tags."""
+def _control_factor(tags: dict[str, Any], intersection: bool = False) -> float:
+    """How much of an uncontrolled crossing's (or, with intersection=True, junction's) risk
+    remains at a node with these tags."""
     if tags.get("highway") == "traffic_signals" or tags.get("crossing") in {"traffic_signals", "signals"}:
-        return SIGNAL_CROSSING_FACTOR
-    if tags.get("oakville:crossing_control") == "crossover":
+        return SIGNAL_INTERSECTION_FACTOR if intersection else SIGNAL_CROSSING_FACTOR
+    if tags.get("oakville:crossing_control") == "crossover" and not intersection:
         return CROSSOVER_CROSSING_FACTOR
     return 1.0
 

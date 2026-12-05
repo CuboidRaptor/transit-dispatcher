@@ -594,6 +594,21 @@ class CrossingControlTests(unittest.TestCase):
         self.assertAlmostEqual(risks[-79.67], full * main.CROSSOVER_CROSSING_FACTOR)
         self.assertAlmostEqual(risks[-79.669], full)  # Not built yet: no discount.
 
+    def test_route_detours_up_to_about_400_m_of_sidewalk_to_cross_at_a_light(self):
+        sidewalk = {"highway": "footway", "oakville:sidewalk": "Sidewalk"}
+        unsignalled = main.CROSSING_RISK[3] * main.FAST_WIDE_CROSSING_FACTOR
+        for detour_m, expected in ((350, "light"), (450, "direct")):
+            graph = nx.DiGraph()
+            for node in ("s", "e", "light"):
+                graph.add_node(node, point=(43.44, -79.67), tags={})
+            graph.add_edge("s", "e", length=30, tags={**sidewalk, "oakville:crossing_risk": unsignalled})
+            graph.add_edge("s", "light", length=detour_m / 2, tags=dict(sidewalk))
+            graph.add_edge("light", "e", length=30 + detour_m / 2, tags={
+                **sidewalk, "oakville:crossing_risk": unsignalled * main.SIGNAL_CROSSING_FACTOR,
+            })
+            path = main._safest_path(graph, "s", "e", "walking", False, False, 60)
+            self.assertEqual("light" if "light" in path else "direct", expected, detour_m)
+
     def test_point_layers_are_cached_with_bounds(self):
         self.assertEqual(main._feature_bounds(self.point(-79.67, 43.44)), (-79.67, 43.44, -79.67, 43.44))
 
