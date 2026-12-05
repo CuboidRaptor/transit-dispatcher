@@ -715,6 +715,28 @@ input[type="range"]::-moz-range-thumb {
   transition: background-color 150ms var(--ease-out);
 }
 
+.share-link {
+  min-height: 44px;
+  width: 100%;
+  margin-top: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--brand);
+  font-size: 0.9333rem;
+  font-weight: 600;
+  transition: background-color 150ms var(--ease-out), border-color 150ms var(--ease-out);
+}
+
+.share-link:disabled {
+  cursor: progress;
+  opacity: 0.65;
+}
+
 .alert {
   display: flex;
   align-items: flex-start;
@@ -842,6 +864,11 @@ input[type="range"]::-moz-range-thumb {
 
   .maps-link:hover {
     background: var(--brand-hover);
+  }
+
+  .share-link:not(:disabled):hover {
+    border-color: var(--brand);
+    background: var(--brand-soft);
   }
 }
 

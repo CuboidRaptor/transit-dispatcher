@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownUp, Bike, Check, ChevronDown, CloudRain, Footprints, LocateFixed, MapPin, Moon,
-  ExternalLink, Navigation, TriangleAlert, X,
+  ExternalLink, Navigation, Share2, TriangleAlert, X,
 } from "lucide-react";
 import { CircleMarker, MapContainer, Polyline, TileLayer, Tooltip, useMap, useMapEvents } from "react-leaflet";
 
@@ -25,7 +25,7 @@ function FitRoutes({ routes, origin, destination }) {
     }
     if (!points.length) return;
     // Leave room for the results card that sits over the bottom of the map.
-    const bottom = routes.length ? 260 : 32;
+    const bottom = routes.length ? 320 : 32;
     map.fitBounds(points, { paddingTopLeft: [32, 32], paddingBottomRight: [32, bottom], maxZoom: 16 });
   }, [map, routes, origin, destination]);
   return null;
@@ -202,6 +202,34 @@ function googleMapsUrl(route, origin, destination, mode) {
   return `https://www.google.com/maps/dir/?${params}`;
 }
 
+function readSharedTrip() {
+  const params = new URLSearchParams(window.location.search);
+  const point = (prefix) => {
+    const latText = params.get(`${prefix}Lat`);
+    const lonText = params.get(`${prefix}Lon`);
+    const label = params.get(`${prefix}Label`)?.trim();
+    const lat = Number(latText);
+    const lon = Number(lonText);
+    if (
+      latText === null || latText.trim() === "" || lonText === null || lonText.trim() === "" || !label ||
+      !Number.isFinite(lat) || lat < -90 || lat > 90 ||
+      !Number.isFinite(lon) || lon < -180 || lon > 180
+    ) return null;
+    return { lat, lon, label, selected: true };
+  };
+  const origin = point("from");
+  const destination = point("to");
+  const budget = Number(params.get("budget"));
+  return {
+    origin: origin && destination ? origin : { label: "", selected: false },
+    destination: origin && destination ? destination : { label: "", selected: false },
+    mode: params.get("mode") === "biking" ? "biking" : "walking",
+    budget: Number.isInteger(budget) && budget >= 10 && budget <= 60 ? budget : 30,
+    afterDark: params.get("dark") === "1",
+    badWeather: params.get("weather") === "1",
+  };
+}
+
 function RouteRow({ kind, title, route, extra }) {
   return (
     <div className={`route-row route-row-${kind}`}>
@@ -221,12 +249,13 @@ function RouteRow({ kind, title, route, extra }) {
 }
 
 export default function App() {
-  const [origin, setOrigin] = useState({ label: "", selected: false });
-  const [destination, setDestination] = useState({ label: "", selected: false });
-  const [mode, setMode] = useState("walking");
-  const [budget, setBudget] = useState(30);
-  const [afterDark, setAfterDark] = useState(false);
-  const [badWeather, setBadWeather] = useState(false);
+  const [initialTrip] = useState(readSharedTrip);
+  const [origin, setOrigin] = useState(initialTrip.origin);
+  const [destination, setDestination] = useState(initialTrip.destination);
+  const [mode, setMode] = useState(initialTrip.mode);
+  const [budget, setBudget] = useState(initialTrip.budget);
+  const [afterDark, setAfterDark] = useState(initialTrip.afterDark);
+  const [badWeather, setBadWeather] = useState(initialTrip.badWeather);
   const [routes, setRoutes] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
@@ -287,6 +316,44 @@ export default function App() {
     clearTimeout(toastTimer.current);
     setToast(next);
     toastTimer.current = setTimeout(() => setToast(null), next.undoId ? 10000 : 6000);
+  };
+  const shareRoute = async () => {
+    const url = new URL(window.location.href);
+    url.search = "";
+    url.hash = "";
+    for (const [key, value] of Object.entries({
+      fromLat: origin.lat,
+      fromLon: origin.lon,
+      fromLabel: origin.label,
+      toLat: destination.lat,
+      toLon: destination.lon,
+      toLabel: destination.label,
+      mode,
+      budget,
+      dark: afterDark ? "1" : "0",
+      weather: badWeather ? "1" : "0",
+    })) {
+      url.searchParams.set(key, String(value));
+    }
+    const data = {
+      title: "My safer route",
+      text: `${origin.label} to ${destination.label}. This link includes both trip locations; the route is recalculated when opened.`,
+      url: url.toString(),
+    };
+    try {
+      if (navigator.share) {
+        await navigator.share(data);
+        showToast({ message: "Route shared." });
+      } else if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(data.url);
+        showToast({ message: "Route link copied. It includes both trip locations." });
+      } else {
+        throw new Error("Sharing isn't available in this browser.");
+      }
+    } catch (reason) {
+      if (reason.name === "AbortError") return;
+      showToast({ message: reason.message || "Could not share this route.", tone: "error" });
+    }
   };
   const afterReportChange = () => {
     setNearMissVersion((version) => version + 1);
@@ -421,6 +488,9 @@ export default function App() {
                 target="_blank" rel="noopener noreferrer">
                 <ExternalLink size={16} aria-hidden="true" /> Open safer route in Google Maps
               </a>
+              <button type="button" className="share-link" onClick={shareRoute} disabled={loading}>
+                <Share2 size={16} aria-hidden="true" /> Share safer route
+              </button>
             </section>
           )}
         </section>
