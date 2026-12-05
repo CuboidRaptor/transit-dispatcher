@@ -947,7 +947,7 @@ export default function App() {
                 <progress className="walk-progress" value={walk.progressFraction} max="1" aria-label="Walk route progress" />
                 <div className="walk-progress-label">
                   <span>{Math.round(walk.progressFraction * 100)}% complete</span>
-                  <span>{walk.mode === "demo" ? "Simulated" : "Elapsed"}: {walk.elapsedMinutes} min</span>
+                  {walk.mode !== "demo" && <span>Elapsed: {walk.elapsedMinutes} min</span>}
                 </div>
                 <button type="button" className="walk-stop" onClick={stopWalk}>
                   {walk.mode === "demo" && walk.completed ? "Close demo" : "End walk"}
