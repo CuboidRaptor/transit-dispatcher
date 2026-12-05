@@ -110,6 +110,53 @@ function FitRoutes({ routes, origin, destination }) {
   return null;
 }
 
+const controlIcons = {
+  signals: L.divIcon({
+    className: "control-icon",
+    iconSize: [14, 30],
+    iconAnchor: [7, 15],
+    tooltipAnchor: [0, -15],
+    html: `<svg viewBox="0 0 14 30" width="14" height="30" aria-hidden="true">
+      <rect x="0.75" y="0.75" width="12.5" height="28.5" rx="4" fill="#1d1d1b" stroke="#fff" stroke-width="1.5"/>
+      <circle cx="7" cy="7.5" r="2.9" fill="#e5483a"/>
+      <circle cx="7" cy="15" r="2.9" fill="#f5c400"/>
+      <circle cx="7" cy="22.5" r="2.9" fill="#3fb56b"/>
+    </svg>`,
+  }),
+  crossover: L.divIcon({
+    className: "control-icon",
+    iconSize: [22, 22],
+    iconAnchor: [11, 11],
+    tooltipAnchor: [0, -11],
+    html: `<svg viewBox="0 0 22 22" width="22" height="22" aria-hidden="true">
+      <rect x="0.75" y="0.75" width="20.5" height="20.5" rx="4" fill="#fff" stroke="#1d1d1b" stroke-width="1.5"/>
+      <path d="M5 4.5v13M9 4.5v13M13 4.5v13M17 4.5v13" stroke="#1d1d1b" stroke-width="2.2"/>
+    </svg>`,
+  }),
+};
+
+// Traffic lights and pedestrian crossovers the shown routes pass (both routes, without repeats).
+function RouteControls({ routes }) {
+  const seen = new Set();
+  const controls = [];
+  for (const route of routes) {
+    for (const control of route?.controls || []) {
+      const key = `${control.lat},${control.lon}`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        controls.push(control);
+      }
+    }
+  }
+  return controls.map((control) => (
+    <Marker key={`${control.lat},${control.lon}`} position={[control.lat, control.lon]}
+      icon={controlIcons[control.kind] || controlIcons.signals} keyboard={false} zIndexOffset={-500}
+      alt={control.kind === "crossover" ? "Pedestrian crossover" : "Traffic light"}>
+      <Tooltip direction="top">{control.kind === "crossover" ? "Pedestrian crossover" : "Traffic light"}</Tooltip>
+    </Marker>
+  ));
+}
+
 const cautionIcons = new Map();
 
 // Road-style caution sign; bigger with more reports, with a count badge once there are several.
@@ -864,6 +911,7 @@ export default function App() {
             <FitRoutes routes={routeLines} origin={origin} destination={destination} />
             {routes?.fastest && <Polyline positions={routes.fastest.coordinates.map(([lon, lat]) => [lat, lon])} pathOptions={{ color: FAST_COLOR, weight: 5, opacity: 0.85, dashArray: "8 10", lineCap: "round" }} />}
             {routes?.safest && <Polyline positions={routes.safest.coordinates.map(([lon, lat]) => [lat, lon])} pathOptions={{ color: SAFE_COLOR, weight: 6, opacity: 0.95, lineCap: "round" }} />}
+            <RouteControls routes={routeLines} />
             {walk?.demoAlert && <CircleMarker center={[walk.demoAlert.lat, walk.demoAlert.lon]} radius={9}
               pathOptions={{ color: "#fff", weight: 2, fillColor: "#b8503d", fillOpacity: 0.95 }}>
               <Tooltip direction="top">Simulated report</Tooltip>

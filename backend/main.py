@@ -1541,6 +1541,7 @@ def _crossing_controls(datasets: dict[str, list[dict[str, Any]]]) -> list[tuple[
 def _apply_crossing_controls(graph: nx.DiGraph, datasets: dict[str, list[dict[str, Any]]]) -> int:
     """Tag intersections and sidewalk crossings near a Town signal or crossover as controlled."""
     controls = _crossing_controls(datasets)
+    graph.graph["_crossing_controls"] = controls
     if not controls or not graph:
         return 0
     cell = NODE_GRID_CELL
@@ -1813,6 +1814,30 @@ def _trim_hairpins(view: _RoutingView, path: list[NodeId]) -> list[NodeId]:
     return path
 
 
+def _route_controls(view: _RoutingView, path: list[NodeId]) -> list[dict[str, Any]]:
+    """Town traffic lights and crossovers within reach of the route, for display."""
+    controls = view.graph.graph.get("_crossing_controls") or []
+    if not controls or len(path) < 2:
+        return []
+    cell = NODE_GRID_CELL
+    by_cell: dict[tuple[int, int], list[int]] = defaultdict(list)
+    for index, (point, _) in enumerate(controls):
+        by_cell[(math.floor(point[0] / cell), math.floor(point[1] / cell))].append(index)
+    found: set[int] = set()
+    for node in path:
+        lat, lon = view.node_data(node)["point"]
+        row, col = math.floor(lat / cell), math.floor(lon / cell)
+        for d_row in (-1, 0, 1):
+            for d_col in (-1, 0, 1):
+                for index in by_cell.get((row + d_row, col + d_col), ()):
+                    if index not in found and _distance_m(controls[index][0], (lat, lon)) <= CROSSING_CONTROL_RADIUS_M:
+                        found.add(index)
+    return [
+        {"lat": controls[i][0][0], "lon": controls[i][0][1], "kind": controls[i][1]}
+        for i in sorted(found)
+    ]
+
+
 def _serialize_route(
     graph: Any,
     path: list[NodeId],
@@ -1841,6 +1866,7 @@ def _serialize_route(
             near_miss_alerts[center] = reports
     return {
         "coordinates": coordinates,
+        "controls": _route_controls(view, path),
         "distance_km": round(distance / 1000, 2),
         "minutes": math.ceil(minutes),
         "safety_score": score,

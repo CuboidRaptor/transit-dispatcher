@@ -609,6 +609,22 @@ class CrossingControlTests(unittest.TestCase):
             path = main._safest_path(graph, "s", "e", "walking", False, False, 60)
             self.assertEqual("light" if "light" in path else "direct", expected, detour_m)
 
+    def test_route_lists_lights_and_crossovers_it_passes(self):
+        graph = nx.DiGraph()
+        graph.add_node("a", point=(43.4400, -79.6700), tags={})
+        graph.add_node("b", point=(43.4420, -79.6700), tags={})
+        graph.add_edge("a", "b", length=222, tags={"highway": "footway"})
+        datasets = {
+            "Oakville traffic signals": [self.point(-79.6700, 43.44005)],  # ~6 m from a
+            "Oakville pedestrian crossovers": [
+                self.point(-79.6700, 43.44195, Status="Existing"),  # ~6 m from b
+                self.point(-79.6650, 43.4410, Status="Existing"),  # 400 m away
+            ],
+        }
+        main._apply_crossing_controls(graph, datasets)
+        route = main._serialize_route(graph, ["a", "b"], "walking", False, False)
+        self.assertEqual([control["kind"] for control in route["controls"]], ["signals", "crossover"])
+
     def test_point_layers_are_cached_with_bounds(self):
         self.assertEqual(main._feature_bounds(self.point(-79.67, 43.44)), (-79.67, 43.44, -79.67, 43.44))
 

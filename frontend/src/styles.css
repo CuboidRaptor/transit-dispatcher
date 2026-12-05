@@ -248,6 +248,14 @@ a {
   box-shadow: var(--shadow);
 }
 
+.control-icon {
+  filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 0.35));
+}
+
+.control-icon svg {
+  display: block;
+}
+
 .near-miss-icon {
   position: relative;
   filter: drop-shadow(0 1px 1.5px rgb(0 0 0 / 0.35));
