@@ -3,4 +3,5 @@ frontend/dist/
 backend/__pycache__/
 backend/.venv/
 backend/.cache/
+backend/.data/
 .venv/

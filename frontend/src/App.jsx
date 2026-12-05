@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownUp, Bike, Check, ChevronDown, CloudRain, Footprints, LocateFixed, MapPin, Moon,
-  Navigation, ShieldCheck, TriangleAlert,
+  Navigation, ShieldCheck, TriangleAlert, X,
 } from "lucide-react";
-import { CircleMarker, MapContainer, Polyline, TileLayer, useMap } from "react-leaflet";
+import { CircleMarker, MapContainer, Polyline, TileLayer, Tooltip, useMap, useMapEvents } from "react-leaflet";
 
 const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
 const OAKVILLE = [43.4443, -79.6666];
@@ -28,6 +28,57 @@ function FitRoutes({ routes, origin, destination }) {
     const bottom = routes.length ? 200 : 32;
     map.fitBounds(points, { paddingTopLeft: [32, 32], paddingBottomRight: [32, bottom], maxZoom: 16 });
   }, [map, routes, origin, destination]);
+  return null;
+}
+
+const NEAR_MISS_COLOR = "#b8503d";
+const LOCATION_ACCURACY_M = 75;
+
+function NearMissLayer({ refreshKey }) {
+  const map = useMap();
+  const [spots, setSpots] = useState([]);
+  const timer = useRef();
+  const load = () => {
+    clearTimeout(timer.current);
+    timer.current = setTimeout(async () => {
+      if (map.getZoom() < 13) {
+        setSpots([]);
+        return;
+      }
+      const bounds = map.getBounds();
+      const query = new URLSearchParams({
+        south: bounds.getSouth(), west: bounds.getWest(), north: bounds.getNorth(), east: bounds.getEast(),
+      });
+      try {
+        const response = await fetch(`${API}/api/near-misses?${query}`);
+        if (response.ok) setSpots(await response.json());
+      } catch {
+        // Markers are a nice-to-have; routing still accounts for reports server-side.
+      }
+    }, 300);
+  };
+  useMapEvents({ moveend: load });
+  useEffect(() => {
+    load();
+    return () => clearTimeout(timer.current);
+  }, [refreshKey]);
+  return spots.map((spot) => (
+    <CircleMarker key={`${spot.lat},${spot.lon}`} center={[spot.lat, spot.lon]}
+      radius={6 + Math.min(spot.reports, 5)}
+      pathOptions={{ color: "#fff", weight: 2, fillColor: NEAR_MISS_COLOR, fillOpacity: 0.85 }}>
+      <Tooltip direction="top" offset={[0, -6]}>
+        {spot.reports} near miss{spot.reports === 1 ? "" : "es"} reported
+      </Tooltip>
+    </CircleMarker>
+  ));
+}
+
+function PickSpot({ active, onPick }) {
+  useMapEvents({
+    click(event) {
+      if (active) onPick(event.latlng.lat, event.latlng.lng);
+    },
+  });
   return null;
 }
 
@@ -149,6 +200,10 @@ export default function App() {
   // even after a "doesn't fit your time limit" error.
   const [searched, setSearched] = useState(false);
   const latestRequest = useRef(0);
+  const [reportState, setReportState] = useState("idle"); // idle | locating | picking | sending
+  const [toast, setToast] = useState(null);
+  const [nearMissVersion, setNearMissVersion] = useState(0);
+  const toastTimer = useRef();
 
   const runRoute = async () => {
     if (!origin.selected || !destination.selected) {
@@ -195,6 +250,75 @@ export default function App() {
 
   const routeLines = useMemo(() => routes ? [routes.fastest, routes.safest] : [], [routes]);
   const extraMinutes = routes ? Math.max(0, routes.safest.minutes - routes.fastest.minutes) : 0;
+  const showToast = (next) => {
+    clearTimeout(toastTimer.current);
+    setToast(next);
+    toastTimer.current = setTimeout(() => setToast(null), next.undoId ? 10000 : 6000);
+  };
+  const afterReportChange = () => {
+    setNearMissVersion((version) => version + 1);
+    // Reports change intersection risk, so refresh the shown routes.
+    if (searched && origin.selected && destination.selected) runRoute();
+  };
+  const sendReport = async (lat, lon, fromLocation = false) => {
+    setReportState("sending");
+    try {
+      const response = await fetch(`${API}/api/near-misses`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lat, lon }),
+      });
+      const data = await response.json();
+      if (response.status === 422 && fromLocation) {
+        // Not standing at an intersection (e.g. reporting after walking on): let them tap it.
+        setReportState("picking");
+        showToast({ message: "No intersection right here. Tap the one where it happened." });
+        return;
+      }
+      if (!response.ok) throw new Error(data.detail || "Could not save the report.");
+      showToast({
+        message: data.reports > 1
+          ? `Near miss reported. ${data.reports} reports at this intersection.`
+          : "Near miss reported at this intersection.",
+        undoId: data.id,
+      });
+      afterReportChange();
+    } catch (reason) {
+      showToast({ message: reason.message || "Could not reach the server.", tone: "error" });
+    }
+    setReportState((state) => (state === "sending" ? "idle" : state));
+  };
+  const startReport = () => {
+    if (!("geolocation" in navigator)) {
+      setReportState("picking");
+      return;
+    }
+    setReportState("locating");
+    navigator.geolocation.getCurrentPosition(
+      (position) => {
+        if (position.coords.accuracy > LOCATION_ACCURACY_M) {
+          setReportState("picking");
+          showToast({ message: "Your location isn't precise enough. Tap the intersection on the map." });
+          return;
+        }
+        sendReport(position.coords.latitude, position.coords.longitude, true);
+      },
+      () => setReportState("picking"), // Denied, unavailable or timed out: let them tap the map.
+      { enableHighAccuracy: true, timeout: 10000, maximumAge: 30000 },
+    );
+  };
+  const undoReport = async (id) => {
+    setToast(null);
+    try {
+      const response = await fetch(`${API}/api/near-misses/${id}`, { method: "DELETE" });
+      if (!response.ok) throw new Error();
+      showToast({ message: "Report removed." });
+      afterReportChange();
+    } catch {
+      showToast({ message: "This report can no longer be undone.", tone: "error" });
+    }
+  };
+
   const resetResults = () => {
     latestRequest.current += 1; // Drop any response still in flight for the old inputs.
     setRoutes(null);
@@ -228,7 +352,7 @@ export default function App() {
       </header>
 
       <main className="workspace">
-        <section className="map-area" aria-label="Route map">
+        <section className={`map-area ${reportState === "picking" ? "is-picking" : ""}`} aria-label="Route map">
           <MapContainer center={OAKVILLE} zoom={14} zoomControl={false} className="map">
             <TileLayer attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
             <FitRoutes routes={routeLines} origin={origin} destination={destination} />
@@ -236,10 +360,23 @@ export default function App() {
             {routes?.safest && <Polyline positions={routes.safest.coordinates.map(([lon, lat]) => [lat, lon])} pathOptions={{ color: SAFE_COLOR, weight: 6, opacity: 0.95, lineCap: "round" }} />}
             {origin.selected && <CircleMarker center={[origin.lat, origin.lon]} radius={8} pathOptions={{ color: "#fff", weight: 3, fillColor: SAFE_COLOR, fillOpacity: 1 }} />}
             {destination.selected && <CircleMarker center={[destination.lat, destination.lon]} radius={8} pathOptions={{ color: "#fff", weight: 3, fillColor: FAST_COLOR, fillOpacity: 1 }} />}
+            <NearMissLayer refreshKey={nearMissVersion} />
+            <PickSpot active={reportState === "picking"} onPick={sendReport} />
             <div className="map-controls">
               <RecenterButton />
             </div>
           </MapContainer>
+          {reportState === "picking" ? (
+            <div className="pick-banner" role="status">
+              <span>Tap the intersection where it happened</span>
+              <button type="button" className="text-button" onClick={() => setReportState("idle")}>Cancel</button>
+            </div>
+          ) : (
+            <button type="button" className="report-button" onClick={startReport} disabled={reportState !== "idle"}>
+              <TriangleAlert size={18} aria-hidden="true" />
+              {reportState === "locating" ? "Locating…" : reportState === "sending" ? "Saving…" : "Report near miss"}
+            </button>
+          )}
           {loading && <div className="map-status" role="status"><span className="loader" aria-hidden="true" /> Finding routes…</div>}
           {routes && (
             <section className="results" aria-label="Route results" aria-live="polite">
@@ -325,6 +462,11 @@ export default function App() {
               and avoids arterial roads and large intersections. Fast, wide roads and unsignalled crossings
               of big roads count against a route. It never exceeds your time limit.
             </p>
+            <p>
+              Had a close call? Tap “Report near miss” at the intersection. Each report makes routes avoid
+              that intersection a little more; older reports count less over time. Reports are anonymous
+              and can be undone for 10 minutes.
+            </p>
             {routes?.data_note && <p>{routes.data_note}</p>}
             {routes?.data_sources?.sources && (
               <>
@@ -352,6 +494,18 @@ export default function App() {
           </p>
         </aside>
       </main>
+
+      {toast && (
+        <div className={`toast ${toast.tone === "error" ? "toast-error" : ""}`} role="status" aria-live="polite">
+          <span>{toast.message}</span>
+          {toast.undoId && (
+            <button type="button" className="text-button" onClick={() => undoReport(toast.undoId)}>Undo</button>
+          )}
+          <button type="button" className="toast-close" aria-label="Dismiss" onClick={() => setToast(null)}>
+            <X size={16} />
+          </button>
+        </div>
+      )}
     </div>
   );
 }

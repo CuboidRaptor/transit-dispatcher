@@ -2,11 +2,16 @@ import random
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import networkx as nx
 
 import main
+
+# Keep tests away from the real near-miss database.
+_TEST_DATA = tempfile.TemporaryDirectory()
+main.NEAR_MISSES = main.NearMissStore(Path(_TEST_DATA.name) / "near_misses.sqlite3")
 
 
 def sample_graph() -> nx.Graph:
@@ -487,6 +492,118 @@ class CityNetworkConnectivityTests(unittest.TestCase):
 
         self.assertEqual(main._nearest_node(graph, (43.4400, -79.6689)), "island-a")
         self.assertIn(main._snap_to_network(graph, (43.4400, -79.6689)), range(6))
+
+
+class NearMissTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.store = main.NearMissStore(Path(self.directory.name) / "reports.sqlite3")
+        self.patch = patch.object(main, "NEAR_MISSES", self.store)
+        self.patch.start()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.directory.cleanup()
+
+    def two_way(self, graph, a, b, length, tags):
+        graph.add_edge(a, b, length=length, tags=dict(tags))
+        graph.add_edge(b, a, length=length, tags=dict(tags))
+
+    def twin_streets(self):
+        """Two identical residential routes s->e, via junction 'w' (west) or 'x' (east)."""
+        graph = nx.DiGraph()
+        points = {
+            "s": (43.4400, -79.6700), "e": (43.4440, -79.6700),
+            "w": (43.4420, -79.6710), "x": (43.4420, -79.6690),
+            "w2": (43.4420, -79.6720), "x2": (43.4420, -79.6680),
+        }
+        for node, point in points.items():
+            graph.add_node(node, point=point, tags={})
+        street = {"highway": "residential"}
+        for junction in ("w", "x"):
+            self.two_way(graph, "s", junction, 300, street)
+            self.two_way(graph, junction, "e", 300, street)
+        # Side streets make w and x real 3-way intersections.
+        self.two_way(graph, "w", "w2", 80, street)
+        self.two_way(graph, "x", "x2", 80, street)
+        return graph
+
+    def test_reports_merge_at_intersection_and_add_capped_decaying_risk(self):
+        now = 1_000_000.0
+        first = self.store.add(43.4420, -79.6710, "client-a", now=now)
+        second = self.store.add(43.44201, -79.67101, "client-b", now=now)  # ~1 m away: same spot
+
+        self.assertEqual((second["lat"], second["lon"]), (first["lat"], first["lon"]))
+        self.assertEqual(second["reports"], 2)
+        zone = self.store.zones(now=now)[(43.4420, -79.6710)]
+        self.assertAlmostEqual(zone["risk"], 2 * main.NEAR_MISS_RISK)
+        half_life_later = now + main.NEAR_MISS_HALF_LIFE_DAYS * 86_400
+        self.assertAlmostEqual(self.store.zones(now=half_life_later)[(43.4420, -79.6710)]["risk"], main.NEAR_MISS_RISK)
+        for index in range(10):
+            self.store.add(43.4420, -79.6710, f"client-{index + 10}", now=now)
+        self.assertEqual(self.store.zones(now=now)[(43.4420, -79.6710)]["risk"], main.NEAR_MISS_MAX_RISK)
+
+    def test_same_person_cannot_repeat_a_report_or_exceed_daily_limit(self):
+        now = 2_000_000.0
+        self.store.add(43.4420, -79.6710, "client-a", now=now)
+        with self.assertRaises(main.NearMissLimit):
+            self.store.add(43.4420, -79.6710, "client-a", now=now + 60)
+        self.store.add(43.4420, -79.6710, "client-a", now=now + 86_401)  # Next day is fine.
+
+        with patch.object(main, "NEAR_MISS_DAILY_LIMIT", 2):
+            self.store.add(43.5000, -79.7000, "client-b", now=now)
+            self.store.add(43.5100, -79.7000, "client-b", now=now)
+            with self.assertRaises(main.NearMissLimit):
+                self.store.add(43.5200, -79.7000, "client-b", now=now)
+
+    def test_only_reporter_can_undo_within_window(self):
+        now = 3_000_000.0
+        report = self.store.add(43.4420, -79.6710, "client-a", now=now)
+        self.assertFalse(self.store.remove(report["id"], "client-b", now=now + 5))
+        self.assertTrue(self.store.remove(report["id"], "client-a", now=now + 5))
+        late = self.store.add(43.4420, -79.6710, "client-c", now=now)
+        self.assertFalse(self.store.remove(late["id"], "client-c", now=now + main.NEAR_MISS_UNDO_S + 1))
+
+    def test_client_key_hides_address(self):
+        key = self.store.client_key("203.0.113.7")
+        self.assertNotIn("203.0.113.7", key)
+        self.assertEqual(key, self.store.client_key("203.0.113.7"))
+        self.assertNotEqual(key, self.store.client_key("203.0.113.8"))
+
+    def test_safest_route_avoids_reported_intersection_and_score_drops(self):
+        graph = self.twin_streets()
+        before = main._safest_path(graph, "s", "e", "walking", False, False, 30)
+        reported = before[1]
+        avoided_score = main._serialize_route(graph, before, "walking", False, False)["safety_score"]
+        lat, lon = graph.nodes[reported]["point"]
+        self.store.add(lat, lon, "client-a")
+
+        after = main._safest_path(graph, "s", "e", "walking", False, False, 30)
+        self.assertNotIn(reported, after)
+        through_reported = main._serialize_route(graph, before, "walking", False, False)["safety_score"]
+        self.assertLess(through_reported, avoided_score)
+
+    def test_report_api_snaps_to_nearest_intersection(self):
+        graph = self.twin_streets()
+        request = SimpleNamespace(client=SimpleNamespace(host="198.51.100.4"))
+        spot = main.NearMissReport(lat=43.44215, lon=-79.67105)  # ~17 m from junction w
+        with patch.object(main, "_fetch_graph", return_value=(graph, {})):
+            saved = main.report_near_miss(spot, request)
+            with self.assertRaises(main.HTTPException) as duplicate:
+                main.report_near_miss(spot, request)
+
+        self.assertEqual((saved["lat"], saved["lon"]), graph.nodes["w"]["point"])
+        self.assertEqual(duplicate.exception.status_code, 429)
+        listed = main.list_near_misses(south=43.43, west=-79.68, north=43.45, east=-79.66)
+        self.assertEqual(listed, [{"lat": 43.442, "lon": -79.671, "reports": 1, "risk": main.NEAR_MISS_RISK}])
+
+    def test_report_far_from_any_intersection_is_rejected(self):
+        graph = self.twin_streets()
+        request = SimpleNamespace(client=SimpleNamespace(host="198.51.100.4"))
+        with patch.object(main, "_fetch_graph", return_value=(graph, {})):
+            with self.assertRaises(main.HTTPException) as error:
+                main.report_near_miss(main.NearMissReport(lat=43.4300, lon=-79.6700), request)
+        self.assertEqual(error.exception.status_code, 422)
 
 
 class MapDataCacheTests(unittest.TestCase):

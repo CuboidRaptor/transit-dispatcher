@@ -1,5 +1,9 @@
+import hashlib
 import heapq
+import hmac
 import json
+import secrets
+import sqlite3
 import logging
 import math
 import os
@@ -7,13 +11,13 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Any
 
 import networkx as nx
 import requests
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
@@ -32,7 +36,7 @@ app.add_middleware(
     allow_origins=os.getenv(
         "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
     ).split(","),
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"],
 )
 
@@ -99,6 +103,172 @@ class RouteRequest(BaseModel):
     budget_minutes: int = Field(ge=5, le=120)
     after_dark: bool = False
     bad_weather: bool = False
+
+
+class NearMissReport(BaseModel):
+    lat: float = Field(ge=-90, le=90)
+    lon: float = Field(ge=-180, le=180)
+
+
+# Crowdsourced near misses. Each report adds risk to routes passing through its intersection;
+# three fresh reports roughly match a large arterial intersection (0.30-0.45).
+NEAR_MISS_DB = Path(os.getenv("NEAR_MISS_DB", str(Path(__file__).parent / ".data" / "near_misses.sqlite3")))
+NEAR_MISS_RISK = 0.12
+NEAR_MISS_MAX_RISK = 0.6
+NEAR_MISS_HALF_LIFE_DAYS = 180
+NEAR_MISS_SNAP_M = 60.0  # Farthest an intersection may be from the reported spot.
+NEAR_MISS_MERGE_M = 15.0  # Reports this close to an existing one count for the same intersection.
+NEAR_MISS_ZONE_M = 25.0  # Route nodes this close to a reported intersection pass through it.
+NEAR_MISS_UNDO_S = 600
+NEAR_MISS_DAILY_LIMIT = 20
+
+
+class NearMissLimit(Exception):
+    pass
+
+
+class _NearMissIndex:
+    """Immutable snapshot of reported intersections with their current risk, for one request."""
+
+    cell = 0.0005
+
+    def __init__(self, zones: dict[tuple[float, float], float]) -> None:
+        self.grid: dict[tuple[int, int], list[tuple[tuple[float, float], float]]] = defaultdict(list)
+        for center, risk in zones.items():
+            self.grid[(math.floor(center[0] / self.cell), math.floor(center[1] / self.cell))].append(
+                (center, risk)
+            )
+
+    def zone_at(self, point: tuple[float, float]) -> tuple[tuple[float, float], float] | None:
+        if not self.grid:
+            return None
+        row, col = math.floor(point[0] / self.cell), math.floor(point[1] / self.cell)
+        best = None
+        best_distance = NEAR_MISS_ZONE_M
+        for d_row in (-1, 0, 1):
+            for d_col in (-1, 0, 1):
+                for center, risk in self.grid.get((row + d_row, col + d_col), ()):
+                    distance = _distance_m(center, point)
+                    if distance <= best_distance:
+                        best, best_distance = (center, risk), distance
+        return best
+
+
+class NearMissStore:
+    """SQLite-backed near-miss reports, keyed by the intersection they were snapped to."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.lock = threading.Lock()
+        self._salt: bytes | None = None
+        self._index: tuple[float, _NearMissIndex] | None = None
+
+    def _connect(self) -> sqlite3.Connection:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        connection = sqlite3.connect(self.path)
+        connection.execute(
+            "CREATE TABLE IF NOT EXISTS near_misses ("
+            "id INTEGER PRIMARY KEY, lat REAL NOT NULL, lon REAL NOT NULL, "
+            "created_at REAL NOT NULL, client TEXT NOT NULL)"
+        )
+        connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+        return connection
+
+    @contextmanager
+    def _transaction(self):
+        connection = self._connect()
+        try:
+            with connection:  # Commits on success, rolls back on error.
+                yield connection
+        finally:
+            connection.close()
+
+    def client_key(self, address: str) -> str:
+        """Salted hash of the client address, so raw IPs are never stored."""
+        if self._salt is None:
+            configured = os.getenv("NEAR_MISS_SALT")
+            if configured:
+                self._salt = configured.encode()
+            else:
+                with self.lock, self._transaction() as connection:
+                    row = connection.execute("SELECT value FROM meta WHERE key = 'salt'").fetchone()
+                    if row is None:
+                        row = (secrets.token_hex(32),)
+                        connection.execute("INSERT INTO meta (key, value) VALUES ('salt', ?)", row)
+                self._salt = row[0].encode()
+        return hmac.new(self._salt, address.encode(), hashlib.sha256).hexdigest()
+
+    def _rows(self, connection: sqlite3.Connection) -> list[tuple[int, float, float, float, str]]:
+        return connection.execute("SELECT id, lat, lon, created_at, client FROM near_misses").fetchall()
+
+    @staticmethod
+    def _weight(created_at: float, now: float) -> float:
+        age_days = max(0.0, now - created_at) / 86_400
+        return 0.5 ** (age_days / NEAR_MISS_HALF_LIFE_DAYS)
+
+    def zones(self, now: float | None = None) -> dict[tuple[float, float], dict[str, float]]:
+        now = time.time() if now is None else now
+        with self.lock, self._transaction() as connection:
+            rows = self._rows(connection)
+        zones: dict[tuple[float, float], dict[str, float]] = {}
+        for _, lat, lon, created_at, _ in rows:
+            zone = zones.setdefault((lat, lon), {"count": 0, "risk": 0.0})
+            zone["count"] += 1
+            zone["risk"] += NEAR_MISS_RISK * self._weight(created_at, now)
+        for zone in zones.values():
+            zone["risk"] = min(NEAR_MISS_MAX_RISK, zone["risk"])
+        return zones
+
+    def zone_index(self) -> _NearMissIndex:
+        # Rebuilt at most once a minute so decay stays current without a query per request.
+        cached = self._index
+        if cached and time.monotonic() - cached[0] < 60:
+            return cached[1]
+        index = _NearMissIndex({center: zone["risk"] for center, zone in self.zones().items()})
+        self._index = (time.monotonic(), index)
+        return index
+
+    def add(self, lat: float, lon: float, client: str, now: float | None = None) -> dict[str, Any]:
+        now = time.time() if now is None else now
+        with self.lock, self._transaction() as connection:
+            rows = self._rows(connection)
+            center = (lat, lon)
+            nearby = [(_distance_m((r_lat, r_lon), center), (r_lat, r_lon)) for _, r_lat, r_lon, _, _ in rows]
+            close = [item for item in nearby if item[0] <= NEAR_MISS_MERGE_M]
+            if close:
+                center = min(close)[1]
+            recent = [row for row in rows if row[4] == client and now - row[3] < 86_400]
+            if any((row[1], row[2]) == center for row in recent):
+                raise NearMissLimit("You already reported this intersection today.")
+            if len(recent) >= NEAR_MISS_DAILY_LIMIT:
+                raise NearMissLimit("Daily report limit reached. Try again tomorrow.")
+            cursor = connection.execute(
+                "INSERT INTO near_misses (lat, lon, created_at, client) VALUES (?, ?, ?, ?)",
+                (center[0], center[1], now, client),
+            )
+            count = sum(1 for row in rows if (row[1], row[2]) == center) + 1
+        self._index = None
+        return {
+            "id": cursor.lastrowid,
+            "lat": center[0],
+            "lon": center[1],
+            "reports": count,
+            "undo_until": now + NEAR_MISS_UNDO_S,
+        }
+
+    def remove(self, report_id: int, client: str, now: float | None = None) -> bool:
+        """Undo a report; only its reporter, and only within the undo window."""
+        now = time.time() if now is None else now
+        with self.lock, self._transaction() as connection:
+            deleted = connection.execute(
+                "DELETE FROM near_misses WHERE id = ? AND client = ? AND created_at >= ?",
+                (report_id, client, now - NEAR_MISS_UNDO_S),
+            ).rowcount
+        self._index = None
+        return bool(deleted)
+
+
+NEAR_MISSES = NearMissStore(NEAR_MISS_DB)
 
 
 def _distance_m(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -920,6 +1090,9 @@ class _RoutingView:
             (mode, after_dark, bad_weather), {}
         )
         self._node_risk_cache: dict[NodeId, float] = graph.graph.setdefault("_node_risk_cache", {})
+        # Reports can change between requests, so near-miss zones are resolved per request.
+        self._near_miss_index = NEAR_MISSES.zone_index()
+        self._zones: dict[NodeId, tuple[tuple[float, float], float] | None] = {}
         self._metrics: dict[tuple[NodeId, NodeId], tuple[float, float]] = {}
 
     def __contains__(self, node: NodeId) -> bool:
@@ -927,6 +1100,19 @@ class _RoutingView:
 
     def node_data(self, node: NodeId) -> dict[str, Any]:
         return self.extra_nodes[node] if node in self.extra_nodes else self.graph.nodes[node]
+
+    def zone(self, node: NodeId) -> tuple[tuple[float, float], float] | None:
+        if node not in self._zones:
+            self._zones[node] = self._near_miss_index.zone_at(self.node_data(node)["point"])
+        return self._zones[node]
+
+    def near_miss_risk(self, start: NodeId, end: NodeId) -> float:
+        """Charge a reported intersection's penalty once, on the edge that enters its zone."""
+        entered = self.zone(end)
+        if entered is None:
+            return 0.0
+        left = self.zone(start)
+        return 0.0 if left is not None and left[0] == entered[0] else entered[1]
 
     def node_risk(self, node: NodeId) -> float:
         # Overlay nodes and connectors are ignored by _node_risk, so the base value is reusable.
@@ -969,7 +1155,7 @@ class _RoutingView:
                 self._cost_cache[key] = cost
         risk_factor, speed_kmh = cost
         distance = data["length"]
-        risk = distance / 1000 * risk_factor + self.node_risk(end)
+        risk = distance / 1000 * risk_factor + self.node_risk(end) + self.near_miss_risk(start, end)
         minutes = distance / (speed_kmh * 1000 / 60)
         result = (minutes, risk)
         self._metrics[key] = result
@@ -1305,6 +1491,75 @@ def _serialize_route(
     }
 
 
+def _find_intersection(graph: nx.Graph, point: tuple[float, float], max_distance_m: float) -> NodeId | None:
+    """Nearest node where 3+ streets meet and at least one is a road (not only paths)."""
+    grid, _ = _node_grid(graph)
+    row, col = math.floor(point[0] / NODE_GRID_CELL), math.floor(point[1] / NODE_GRID_CELL)
+    best, best_distance = None, max_distance_m
+    for d_row in (-1, 0, 1):
+        for d_col in (-1, 0, 1):
+            for node in grid.get((row + d_row, col + d_col), ()):
+                distance = _distance_m(graph.nodes[node]["point"], point)
+                if distance > best_distance:
+                    continue
+                neighbors = set(graph.adj[node])
+                if graph.is_directed():
+                    neighbors |= set(graph.pred[node])
+                ranks = []
+                for other in neighbors:
+                    edge = graph[node][other] if graph.has_edge(node, other) else graph[other][node]
+                    if not edge["tags"].get("oakville:network_connector"):
+                        ranks.append(ROAD_CLASS_RANK[_road_class(edge["tags"])])
+                if len(ranks) >= 3 and max(ranks) >= 1:
+                    best, best_distance = node, distance
+    return best
+
+
+@app.post("/api/near-misses", status_code=201)
+def report_near_miss(report: NearMissReport, request: Request) -> dict[str, Any]:
+    """Record a near miss at the intersection closest to the given spot.
+
+    responses: 201 report saved (id, snapped lat/lon, reports at that intersection, undo_until);
+    422 no intersection within NEAR_MISS_SNAP_M; 429 duplicate or daily limit reached.
+    """
+    spot = Point(label="Near miss", lat=report.lat, lon=report.lon)
+    # The bike network holds the road intersections without sidewalk corners.
+    graph, _ = _fetch_graph(spot, spot, "biking")
+    node = _find_intersection(graph, (report.lat, report.lon), NEAR_MISS_SNAP_M)
+    if node is None:
+        raise HTTPException(422, f"No intersection within {NEAR_MISS_SNAP_M:.0f} m of this spot.")
+    lat, lon = graph.nodes[node]["point"]
+    client = NEAR_MISSES.client_key(request.client.host if request.client else "unknown")
+    try:
+        return NEAR_MISSES.add(lat, lon, client)
+    except NearMissLimit as exc:
+        raise HTTPException(429, str(exc)) from exc
+
+
+@app.delete("/api/near-misses/{report_id}", status_code=204)
+def undo_near_miss(report_id: int, request: Request) -> Response:
+    """Undo a report. responses: 204 removed; 404 not yours, unknown, or undo window passed."""
+    client = NEAR_MISSES.client_key(request.client.host if request.client else "unknown")
+    if not NEAR_MISSES.remove(report_id, client):
+        raise HTTPException(404, "This report can no longer be undone.")
+    return Response(status_code=204)
+
+
+@app.get("/api/near-misses")
+def list_near_misses(
+    south: float = Query(ge=-90, le=90),
+    west: float = Query(ge=-180, le=180),
+    north: float = Query(ge=-90, le=90),
+    east: float = Query(ge=-180, le=180),
+) -> list[dict[str, Any]]:
+    """Reported intersections inside the box. responses: 200 list of {lat, lon, reports, risk}."""
+    return [
+        {"lat": lat, "lon": lon, "reports": int(zone["count"]), "risk": round(zone["risk"], 3)}
+        for (lat, lon), zone in NEAR_MISSES.zones().items()
+        if south <= lat <= north and west <= lon <= east
+    ][:500]
+
+
 @app.get("/api/health")
 def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -1417,6 +1672,7 @@ def calculate_route(request: RouteRequest) -> dict[str, Any]:
         "data_sources": source_metadata,
         "data_note": (
             "Heuristic safety estimate, not a collision-risk model. No public Oakville collision or municipal "
-            "lighting layer was found in the sources checked; winter tags are not live plowing conditions."
+            "lighting layer was found in the sources checked; winter tags are not live plowing conditions. "
+            "Intersections with near misses reported by users count as riskier; reports are unverified."
         ),
     }

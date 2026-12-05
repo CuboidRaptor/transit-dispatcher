@@ -29,6 +29,7 @@
   /* Stacking scale. The map is isolated, so Leaflet's internal z-indexes stay inside it. */
   --z-map-overlay: 1;
   --z-sticky: 10;
+  --z-toast: 20;
 
   font-family: "DM Sans", system-ui, -apple-system, "Segoe UI", sans-serif;
   font-size: 15px;
@@ -187,7 +188,7 @@ a {
 
 .map-status {
   position: absolute;
-  top: 12px;
+  top: 68px; /* Below the report button so they never overlap on narrow screens. */
   left: 50%;
   translate: -50% 0;
   z-index: var(--z-map-overlay);
@@ -201,6 +202,105 @@ a {
   font-size: 0.9333rem;
   font-weight: 500;
   box-shadow: var(--shadow);
+}
+
+/* Near-miss reporting */
+
+.report-button {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  z-index: var(--z-map-overlay);
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 16px;
+  border: 1px solid #f0cfca;
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--danger);
+  font-weight: 600;
+  box-shadow: var(--shadow);
+  transition: background-color 150ms var(--ease-out);
+}
+
+.report-button:disabled {
+  cursor: progress;
+  color: var(--muted);
+}
+
+.pick-banner {
+  position: absolute;
+  top: 12px;
+  left: 12px;
+  right: 68px;
+  z-index: var(--z-map-overlay);
+  min-height: 44px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 4px 6px 4px 16px;
+  border-radius: var(--radius);
+  background: var(--ink);
+  color: #fff;
+  font-weight: 500;
+  box-shadow: var(--shadow);
+}
+
+.map-area.is-picking .leaflet-container {
+  cursor: crosshair;
+}
+
+.text-button {
+  min-height: 40px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.toast {
+  position: fixed;
+  left: 50%;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  translate: -50% 0;
+  z-index: var(--z-toast);
+  width: min(440px, calc(100% - 32px));
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 6px 6px 16px;
+  border-radius: var(--radius);
+  background: var(--ink);
+  color: #fff;
+  box-shadow: var(--shadow);
+  animation: rise 220ms var(--ease-out);
+}
+
+.toast > span {
+  flex: 1;
+}
+
+.toast-error {
+  background: var(--danger);
+}
+
+.toast-close {
+  width: 40px;
+  height: 40px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: inherit;
 }
 
 /* Results card over the map */
@@ -726,6 +826,15 @@ input[type="range"]::-moz-range-thumb {
     background: var(--surface-muted);
   }
 
+  .report-button:not(:disabled):hover {
+    background: var(--danger-soft);
+  }
+
+  .toast-close:hover,
+  .pick-banner .text-button:hover {
+    background: rgb(255 255 255 / 0.12);
+  }
+
   .toggle:hover {
     border-color: var(--brand);
   }
@@ -793,7 +902,8 @@ input[type="range"]::-moz-range-thumb {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .results {
+  .results,
+  .toast {
     animation: none;
   }
 
