@@ -698,8 +698,9 @@ input[type="range"]::-moz-range-thumb {
 
 /* Actions and feedback */
 
-.primary-button {
-  min-height: 50px;
+.maps-link {
+  min-height: 44px;
+  margin-top: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -708,14 +709,10 @@ input[type="range"]::-moz-range-thumb {
   border-radius: var(--radius-sm);
   background: var(--brand);
   color: #fff;
-  font-size: 1rem;
+  font-size: 0.9333rem;
   font-weight: 600;
+  text-decoration: none;
   transition: background-color 150ms var(--ease-out);
-}
-
-.primary-button:disabled {
-  cursor: progress;
-  opacity: 0.8;
 }
 
 .alert {
@@ -843,7 +840,7 @@ input[type="range"]::-moz-range-thumb {
     color: var(--ink-2);
   }
 
-  .primary-button:not(:disabled):hover {
+  .maps-link:hover {
     background: var(--brand-hover);
   }
 }

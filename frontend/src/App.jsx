@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDownUp, Bike, Check, ChevronDown, CloudRain, Footprints, LocateFixed, MapPin, Moon,
-  Navigation, ShieldCheck, TriangleAlert, X,
+  ExternalLink, Navigation, TriangleAlert, X,
 } from "lucide-react";
 import { CircleMarker, MapContainer, Polyline, TileLayer, Tooltip, useMap, useMapEvents } from "react-leaflet";
 
@@ -25,7 +25,7 @@ function FitRoutes({ routes, origin, destination }) {
     }
     if (!points.length) return;
     // Leave room for the results card that sits over the bottom of the map.
-    const bottom = routes.length ? 200 : 32;
+    const bottom = routes.length ? 260 : 32;
     map.fitBounds(points, { paddingTopLeft: [32, 32], paddingBottomRight: [32, bottom], maxZoom: 16 });
   }, [map, routes, origin, destination]);
   return null;
@@ -168,6 +168,40 @@ function resultsNote(routes, budget) {
   return `About ${routes.sustainability.calories_burned} kcal · ${routes.sustainability.co2_saved_kg} kg CO₂ saved vs driving`;
 }
 
+// Google Maps directions URLs accept up to 9 waypoints; keep one spare for safety.
+const GOOGLE_MAPS_WAYPOINTS = 8;
+
+/**
+ * Directions link that makes Google Maps follow our route: points spread evenly along it are passed
+ * as waypoints, since Google would otherwise pick its own (usually fastest) path.
+ */
+function googleMapsUrl(route, origin, destination, mode) {
+  const coords = route.coordinates; // [lon, lat]
+  const along = [0];
+  for (let i = 1; i < coords.length; i += 1) {
+    const [x1, y1] = coords[i - 1];
+    const [x2, y2] = coords[i];
+    const dx = (x2 - x1) * Math.cos((y1 * Math.PI) / 180);
+    along.push(along[i - 1] + Math.hypot(dx, y2 - y1));
+  }
+  const total = along[along.length - 1];
+  const waypoints = [];
+  for (let k = 1; k <= GOOGLE_MAPS_WAYPOINTS && total > 0; k += 1) {
+    const target = (total * k) / (GOOGLE_MAPS_WAYPOINTS + 1);
+    const index = along.findIndex((distance) => distance >= target);
+    const [lon, lat] = coords[index];
+    waypoints.push(`${lat.toFixed(6)},${lon.toFixed(6)}`);
+  }
+  const params = new URLSearchParams({
+    api: "1",
+    origin: `${origin.lat},${origin.lon}`,
+    destination: `${destination.lat},${destination.lon}`,
+    travelmode: mode === "biking" ? "bicycling" : "walking",
+  });
+  if (waypoints.length) params.set("waypoints", waypoints.join("|"));
+  return `https://www.google.com/maps/dir/?${params}`;
+}
+
 function RouteRow({ kind, title, route, extra }) {
   return (
     <div className={`route-row route-row-${kind}`}>
@@ -196,23 +230,17 @@ export default function App() {
   const [routes, setRoutes] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  // True once a search has run for the current places and options; the slider then re-runs it,
-  // even after a "doesn't fit your time limit" error.
-  const [searched, setSearched] = useState(false);
   const latestRequest = useRef(0);
+  const ready = origin.selected && destination.selected;
   const [reportState, setReportState] = useState("idle"); // idle | locating | picking | sending
   const [toast, setToast] = useState(null);
   const [nearMissVersion, setNearMissVersion] = useState(0);
   const toastTimer = useRef();
 
   const runRoute = async () => {
-    if (!origin.selected || !destination.selected) {
-      setError("Choose a start and destination from the search suggestions.");
-      return;
-    }
+    if (!ready) return;
     const requestId = ++latestRequest.current;
     const isStale = () => requestId !== latestRequest.current;
-    setSearched(true);
     setLoading(true);
     setError("");
     try {
@@ -240,13 +268,18 @@ export default function App() {
       if (!isStale()) setLoading(false);
     }
   };
+  // Route as soon as both places are chosen, and again whenever a setting changes.
   const debounce = useRef();
+  const lastBudget = useRef(budget);
   useEffect(() => {
-    if (!searched) return;
+    if (!ready) return;
+    // Slider drags fire many changes; wait for it to settle. Other changes route right away.
+    const delay = lastBudget.current !== budget ? 650 : 0;
+    lastBudget.current = budget;
     clearTimeout(debounce.current);
-    debounce.current = setTimeout(runRoute, 650);
+    debounce.current = setTimeout(runRoute, delay);
     return () => clearTimeout(debounce.current);
-  }, [budget]);
+  }, [ready, origin.lat, origin.lon, destination.lat, destination.lon, mode, afterDark, badWeather, budget]);
 
   const routeLines = useMemo(() => routes ? [routes.fastest, routes.safest] : [], [routes]);
   const extraMinutes = routes ? Math.max(0, routes.safest.minutes - routes.fastest.minutes) : 0;
@@ -258,7 +291,7 @@ export default function App() {
   const afterReportChange = () => {
     setNearMissVersion((version) => version + 1);
     // Reports change intersection risk, so refresh the shown routes.
-    if (searched && origin.selected && destination.selected) runRoute();
+    if (ready) runRoute();
   };
   const sendReport = async (lat, lon, fromLocation = false) => {
     setReportState("sending");
@@ -322,7 +355,6 @@ export default function App() {
   const resetResults = () => {
     latestRequest.current += 1; // Drop any response still in flight for the old inputs.
     setRoutes(null);
-    setSearched(false);
     setLoading(false);
   };
   const editPlace = (setter, text) => {
@@ -338,6 +370,7 @@ export default function App() {
   const changeOption = (apply) => {
     apply();
     resetResults();
+    setError("");
   };
   const usingFallback = routes?.data_sources?.routing_network?.includes("unavailable");
 
@@ -384,6 +417,10 @@ export default function App() {
                 extra={extraMinutes ? `+${extraMinutes} min` : "no extra time"} />
               <RouteRow kind="fast" title="Fastest route" route={routes.fastest} />
               <p className="results-foot">{resultsNote(routes, budget)}</p>
+              <a className="maps-link" href={googleMapsUrl(routes.safest, origin, destination, mode)}
+                target="_blank" rel="noopener noreferrer">
+                <ExternalLink size={16} aria-hidden="true" /> Open safer route in Google Maps
+              </a>
             </section>
           )}
         </section>
@@ -394,7 +431,7 @@ export default function App() {
             <p>Trails and quiet streets first, big roads last, within your time limit.</p>
           </div>
 
-          <form className="planner-form" onSubmit={(event) => { event.preventDefault(); runRoute(); }}>
+          <form className="planner-form" onSubmit={(event) => event.preventDefault()}>
             <div className="places">
               <PlaceField id="origin" label="From" value={origin.label} selected={origin.selected}
                 icon={<span className="start-dot" />} placeholder="Search a place or address"
@@ -449,9 +486,6 @@ export default function App() {
               )}
             </fieldset>
 
-            <button type="submit" className="primary-button" disabled={loading}>
-              {loading ? <><span className="loader" aria-hidden="true" /> Finding routes…</> : <><ShieldCheck size={18} aria-hidden="true" /> Find route</>}
-            </button>
             {error && <div className="alert" role="alert"><TriangleAlert size={18} aria-hidden="true" /><span>{error}</span></div>}
           </form>
 
