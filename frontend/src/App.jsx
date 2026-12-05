@@ -1,13 +1,17 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  ArrowDownUp, ArrowRight, Bike, Check, ChevronDown, Clock3, CloudRain, Footprints, Leaf,
-  LocateFixed, MapPin, Moon, Navigation, Search, ShieldCheck, Sparkles,
-  TriangleAlert, X,
+  ArrowDownUp, Bike, Check, ChevronDown, CloudRain, Footprints, LocateFixed, MapPin, Moon,
+  Navigation, ShieldCheck, TriangleAlert,
 } from "lucide-react";
 import { CircleMarker, MapContainer, Polyline, TileLayer, useMap } from "react-leaflet";
 
 const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
 const OAKVILLE = [43.4443, -79.6666];
+const COMPACT_QUERY = "(max-width: 899px)";
+const SAFE_COLOR = "#2f6e53";
+const FAST_COLOR = "#e0705d";
+
+const prefersReducedMotion = () => window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
 function FitRoutes({ routes, origin, destination }) {
   const map = useMap();
@@ -19,7 +23,10 @@ function FitRoutes({ routes, origin, destination }) {
     if (origin?.selected && destination?.selected) {
       points.push([origin.lat, origin.lon], [destination.lat, destination.lon]);
     }
-    if (points.length) map.fitBounds(points, { padding: [55, 55], maxZoom: 16 });
+    if (!points.length) return;
+    // Leave room for the results card that sits over the bottom of the map.
+    const bottom = routes.length ? 200 : 32;
+    map.fitBounds(points, { paddingTopLeft: [32, 32], paddingBottomRight: [32, bottom], maxZoom: 16 });
   }, [map, routes, origin, destination]);
   return null;
 }
@@ -27,13 +34,14 @@ function FitRoutes({ routes, origin, destination }) {
 function RecenterButton() {
   const map = useMap();
   return (
-    <button title="Center on Oakville" onClick={() => map.setView(OAKVILLE, 14)}>
-      <LocateFixed size={17} />
+    <button type="button" className="icon-button" aria-label="Center map on Oakville" title="Center on Oakville"
+      onClick={() => map.setView(OAKVILLE, 14)}>
+      <LocateFixed size={18} />
     </button>
   );
 }
 
-function PlaceField({ label, value, onChange, selected, onSelect, icon, placeholder }) {
+function PlaceField({ id, label, value, onChange, selected, onSelect, icon, placeholder }) {
   const [results, setResults] = useState([]);
   const [busy, setBusy] = useState(false);
   const [searchError, setSearchError] = useState(false);
@@ -63,37 +71,55 @@ function PlaceField({ label, value, onChange, selected, onSelect, icon, placehol
   }, [value, selected]);
   return (
     <div className="place-field">
-      <label>{label}</label>
-      <div className="field-control">
-        <span className="field-icon">{icon}</span>
+      <label htmlFor={id}>{label}</label>
+      <div className={`field-control ${selected ? "is-selected" : ""}`}>
+        <span className="field-icon" aria-hidden="true">{icon}</span>
         <input
+          id={id}
           value={value}
           placeholder={placeholder}
+          autoComplete="off"
+          enterKeyHint="search"
           onChange={(event) => onChange(event.target.value)}
-          aria-label={label}
         />
-        {busy && <span className="searching">Searching</span>}
-        {selected && <Check size={15} className="selected-check" />}
+        {busy && <span className="field-status">Searching…</span>}
+        {selected && <Check size={18} className="field-check" aria-label="Place selected" />}
       </div>
       {results.length > 0 && (
-        <div className="suggestions">
+        <ul className="suggestions" aria-label={`${label} suggestions`}>
           {results.map((result) => (
-            <button key={`${result.lat}-${result.lon}`} onClick={() => onSelect(result)}>
-              <MapPin size={15} />
-              <span>{result.label}</span>
-            </button>
+            <li key={`${result.lat}-${result.lon}`}>
+              <button type="button" onClick={() => onSelect(result)}>
+                <MapPin size={16} aria-hidden="true" />
+                <span>{result.label}</span>
+              </button>
+            </li>
           ))}
-        </div>
+        </ul>
       )}
-      {searchError && !selected && <span className="search-error">Place search is unavailable</span>}
+      {searchError && !selected && <p className="field-error">Place search is unavailable. Try again in a moment.</p>}
     </div>
   );
 }
 
-function ScoreRing({ score }) {
+function scoreLevel(score) {
+  return score >= 80 ? "good" : score >= 60 ? "fair" : "poor";
+}
+
+function RouteRow({ kind, title, route, extra }) {
   return (
-    <div className="score-ring" style={{ "--score": `${score * 3.6}deg` }}>
-      <span>{score}</span><small>/100</small>
+    <div className={`route-row route-row-${kind}`}>
+      <span className="route-swatch" aria-hidden="true" />
+      <div className="route-text">
+        <span className="route-title">{title}</span>
+        <span className="route-meta">
+          <strong>{route.minutes} min</strong> · {route.distance_km} km{extra ? ` · ${extra}` : ""}
+        </span>
+      </div>
+      <span className={`score score-${scoreLevel(route.safety_score)}`} title="Estimated safety score out of 100">
+        {route.safety_score}
+        <span className="visually-hidden"> out of 100 safety score</span>
+      </span>
     </div>
   );
 }
@@ -108,21 +134,14 @@ export default function App() {
   const [routes, setRoutes] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
-  const [notice, setNotice] = useState("");
-  const [panelOpen, setPanelOpen] = useState(true);
 
   const runRoute = async () => {
-    if (!origin || !destination) {
-      setError("Choose a start and destination from the search suggestions.");
-      return;
-    }
     if (!origin.selected || !destination.selected) {
-      setError("Select a matching place from the search suggestions before finding a route.");
+      setError("Choose a start and destination from the search suggestions.");
       return;
     }
     setLoading(true);
     setError("");
-    setNotice("");
     try {
       const response = await fetch(`${API}/api/route`, {
         method: "POST",
@@ -135,6 +154,10 @@ export default function App() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.detail || "Could not calculate routes.");
       setRoutes(data);
+      if (window.matchMedia(COMPACT_QUERY).matches) {
+        // On phones the map sits above the form; bring it back into view to show the result.
+        window.scrollTo({ top: 0, behavior: prefersReducedMotion() ? "auto" : "smooth" });
+      }
     } catch (reason) {
       setError(reason.message || "Could not reach the routing service.");
       setRoutes(null);
@@ -151,7 +174,7 @@ export default function App() {
   }, [budget]);
 
   const routeLines = useMemo(() => routes ? [routes.fastest, routes.safest] : [], [routes]);
-  const minutesSaved = routes ? Math.max(0, routes.safest.minutes - routes.fastest.minutes) : 0;
+  const extraMinutes = routes ? Math.max(0, routes.safest.minutes - routes.fastest.minutes) : 0;
   const editPlace = (setter, text) => {
     setter({ label: text, selected: false });
     setRoutes(null);
@@ -162,138 +185,149 @@ export default function App() {
     setRoutes(null);
     setError("");
   };
+  const changeOption = (apply) => {
+    apply();
+    setRoutes(null);
+  };
+  const usingFallback = routes?.data_sources?.routing_network?.includes("unavailable");
 
   return (
-    <main className="app-shell">
+    <div className="app">
       <header className="topbar">
-        <a className="brand" href="#" aria-label="Better Intersections home">
-          <span className="brand-mark"><Navigation size={19} fill="currentColor" /></span>
-          <span>better<span className="brand-light">intersections</span></span>
+        <a className="brand" href="/" aria-label="Better Intersections home">
+          <span className="brand-mark" aria-hidden="true"><Navigation size={16} fill="currentColor" /></span>
+          Better Intersections
         </a>
-        <div className="topbar-meta"><span className="live-dot" /> OAKVILLE, ONTARIO <span className="topbar-divider">/</span> ROUTE PLANNER</div>
-        <button className="how-button" onClick={() => setNotice("Safety estimates use OpenStreetMap tags for paths, bike lanes, road type, speed limits, lighting and surfaces.")}>
-          <Sparkles size={15} /> How it works
-        </button>
+        <span className="topbar-area">Oakville, Ontario</span>
       </header>
 
-      <section className="workspace">
-        <aside className={`planner ${panelOpen ? "" : "planner-collapsed"}`}>
-          <button className="panel-toggle" onClick={() => setPanelOpen(!panelOpen)} aria-label="Toggle route planner">
-            {panelOpen ? <X size={16} /> : <ChevronDown size={16} />}
-          </button>
-          {panelOpen && <>
-            <div className="eyebrow"><span className="eyebrow-line" /> A LITTLE MORE PEACE OF MIND</div>
-            <h1>Take the safer<br />way <span>there.</span></h1>
-            <p className="intro">Find a route that makes the most of your time—and looks out for you along the way.</p>
-
-            <div className="places">
-              <div className="route-connector"><i /><i /><i /></div>
-              <PlaceField label="STARTING POINT" value={origin.label} selected={origin.selected} icon={<span className="start-dot" />} placeholder="Search a place or address"
-                onChange={(text) => editPlace(setOrigin, text)} onSelect={(place) => selectPlace(setOrigin, place)} />
-              <button className="swap-button" aria-label="Swap start and destination" onClick={() => { setOrigin(destination); setDestination(origin); setRoutes(null); }}><ArrowDownUp size={15} /></button>
-              <PlaceField label="DESTINATION" value={destination.label} selected={destination.selected} icon={<MapPin size={16} />} placeholder="Where are you headed?"
-                onChange={(text) => editPlace(setDestination, text)} onSelect={(place) => selectPlace(setDestination, place)} />
-            </div>
-
-            <div className="mode-row">
-              <span className="section-label">I'M</span>
-              <div className="mode-switch">
-                <button className={mode === "walking" ? "active" : ""} onClick={() => { setMode("walking"); setRoutes(null); }}><Footprints size={16} /> Walking</button>
-                <button className={mode === "biking" ? "active" : ""} onClick={() => { setMode("biking"); setRoutes(null); }}><Bike size={17} /> Biking</button>
-              </div>
-            </div>
-
-            <div className="budget-block">
-              <div className="budget-heading"><span className="section-label">I HAVE UP TO</span><strong>{budget}<small> min</small></strong></div>
-              <input aria-label="Maximum travel time in minutes" type="range" min="10" max="60" step="1" value={budget} onChange={(event) => setBudget(Number(event.target.value))} style={{ "--progress": `${((budget - 10) / 50) * 100}%` }} />
-              <div className="range-labels"><span>10 min</span><span>60 min</span></div>
-            </div>
-
-            <div className="conditions">
-              <span className="section-label">PLAN FOR</span>
-              <button className={`condition-pill ${afterDark ? "on" : ""}`} onClick={() => { setAfterDark(!afterDark); setRoutes(null); }}><Moon size={14} /> After dark</button>
-              <button className={`condition-pill ${badWeather ? "on" : ""}`} onClick={() => { setBadWeather(!badWeather); setRoutes(null); }}><CloudRain size={14} /> Rain / snow</button>
-            </div>
-            {(afterDark || badWeather) && <p className="condition-note">
-              {afterDark && "After dark: known-unlit paths get a larger penalty; unknown OSM lighting gets a smaller uncertainty penalty. Oakville lighting data was not found. "}
-              {badWeather && "Weather scoring uses Oakville trail/sidewalk surface and winter-maintenance fields, not live plowing or weather."}
-            </p>}
-
-            <button className="find-button" onClick={runRoute} disabled={loading}>
-              {loading ? <span className="loader" /> : <><ShieldCheck size={18} /> Find my safer route <ArrowRight size={17} /></>}
-            </button>
-            {error && <div className="error-box"><TriangleAlert size={16} /><span>{error}</span></div>}
-            {notice && <div className="notice-box">{notice}<button onClick={() => setNotice("")}><X size={14} /></button></div>}
-            <div className="map-credit">Thoughtful routes, powered by <strong>OpenStreetMap</strong></div>
-          </>}
-        </aside>
-
+      <main className="workspace">
         <section className="map-area" aria-label="Route map">
           <MapContainer center={OAKVILLE} zoom={14} zoomControl={false} className="map">
             <TileLayer attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors' url="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png" />
             <FitRoutes routes={routeLines} origin={origin} destination={destination} />
-            {routes?.fastest && <Polyline positions={routes.fastest.coordinates.map(([lon, lat]) => [lat, lon])} pathOptions={{ color: "#e47765", weight: 5, opacity: 0.78, dashArray: "9 10", lineCap: "round" }} />}
-            {routes?.safest && <Polyline positions={routes.safest.coordinates.map(([lon, lat]) => [lat, lon])} pathOptions={{ color: "#39785e", weight: 6, opacity: 0.94, lineCap: "round" }} />}
-            {origin.selected && <CircleMarker center={[origin.lat, origin.lon]} radius={8} pathOptions={{ color: "#fff", weight: 3, fillColor: "#39785e", fillOpacity: 1 }} />}
-            {destination.selected && <CircleMarker center={[destination.lat, destination.lon]} radius={8} pathOptions={{ color: "#fff", weight: 3, fillColor: "#e47765", fillOpacity: 1 }} />}
+            {routes?.fastest && <Polyline positions={routes.fastest.coordinates.map(([lon, lat]) => [lat, lon])} pathOptions={{ color: FAST_COLOR, weight: 5, opacity: 0.85, dashArray: "8 10", lineCap: "round" }} />}
+            {routes?.safest && <Polyline positions={routes.safest.coordinates.map(([lon, lat]) => [lat, lon])} pathOptions={{ color: SAFE_COLOR, weight: 6, opacity: 0.95, lineCap: "round" }} />}
+            {origin.selected && <CircleMarker center={[origin.lat, origin.lon]} radius={8} pathOptions={{ color: "#fff", weight: 3, fillColor: SAFE_COLOR, fillOpacity: 1 }} />}
+            {destination.selected && <CircleMarker center={[destination.lat, destination.lon]} radius={8} pathOptions={{ color: "#fff", weight: 3, fillColor: FAST_COLOR, fillOpacity: 1 }} />}
             <div className="map-controls">
               <RecenterButton />
             </div>
           </MapContainer>
-          <div className="map-label"><span className="map-label-dot" /> LIVE MAP <span>·</span> OAKVILLE</div>
+          {loading && <div className="map-status" role="status"><span className="loader" aria-hidden="true" /> Finding routes…</div>}
           {routes && (
-            <>
-              <div className="route-legend">
-                <div><i className="legend-safe" /> Safest within budget</div>
-                <div><i className="legend-fast" /> Fastest route</div>
-              </div>
-              <div className="route-cards">
-                <article className="route-card recommended">
-                  <div className="route-card-top"><span className="route-kicker"><ShieldCheck size={14} /> YOUR SAFER PICK</span><span className="route-tag">WITHIN {budget} MIN</span></div>
-                  <div className="route-info"><ScoreRing score={routes.safest.safety_score} /><div><h2>Safest within budget</h2><p><strong>{routes.safest.minutes} min</strong><span>·</span>{routes.safest.distance_km} km</p></div><div className="route-extra"><Clock3 size={14} /> +{minutesSaved} min</div></div>
-                  <div className="route-card-foot"><span>Safer streets, selected for you</span><span><Leaf size={14} /> {routes.sustainability.calories_burned} cal</span></div>
-                </article>
-                <article className="route-card fastest">
-                  <div className="route-card-top"><span className="route-kicker"><Navigation size={13} /> FASTEST</span><span className="route-tag">BASELINE</span></div>
-                  <div className="route-info"><div className="mini-score">{routes.fastest.safety_score}<small>/100</small></div><div><h2>Fastest route</h2><p><strong>{routes.fastest.minutes} min</strong><span>·</span>{routes.fastest.distance_km} km</p></div></div>
-                  <div className="route-card-foot"><span>Direct, familiar streets</span><span>{routes.sustainability.co2_saved_kg} kg CO₂ avoided*</span></div>
-                </article>
-              </div>
-              <div className="data-provenance">
-                <span>LIVE OAKVILLE DATA</span>
-                {routes.data_sources?.routing_network?.includes("unavailable") && (
-                  <strong className="network-fallback">Using city network (OSM unavailable)</strong>
-                )}
-                {routes.data_sources?.sources?.map((source) => (
-                  <a
-                    key={source.name}
-                    href={source.url}
-                    target="_blank"
-                    rel="noreferrer"
-                    className={source.status === "available" ? "" : "source-unavailable"}
-                    title={`${source.features} features queried; ${source.matched_route_segments} route links matched`}
-                  >
-                    {source.name.replace("Oakville ", "")}
-                    {source.status === "available" ? ` · ${source.matched_route_segments} links` : " · unavailable"}
-                  </a>
-                ))}
-                <a
-                  href="https://www.oakville.ca/town-hall/plans-strategies/open-data/open-data-licence/"
-                  target="_blank"
-                  rel="noreferrer"
-                  title={routes.data_sources?.attribution}
-                >
-                  Data licence
-                </a>
-              </div>
-              <div className="data-disclaimer">{routes.data_note} *Estimated versus driving; calories and emissions are approximate.</div>
-            </>
+            <section className="results" aria-label="Route results" aria-live="polite">
+              <RouteRow kind="safe" title="Safer route" route={routes.safest}
+                extra={extraMinutes ? `+${extraMinutes} min` : "no extra time"} />
+              <RouteRow kind="fast" title="Fastest route" route={routes.fastest} />
+              <p className="results-foot">
+                About {routes.sustainability.calories_burned} kcal · {routes.sustainability.co2_saved_kg} kg CO₂ saved vs driving
+              </p>
+            </section>
           )}
-          {!routes && !loading && <div className="map-hint"><div className="hint-icon"><Search size={17} /></div><div><strong>Your next route, rethought.</strong><span>Choose your time budget, then find a calmer way across town.</span></div><ArrowRight size={17} /></div>}
-          {loading && <div className="map-loading"><span className="loader" /> Finding your routes in OpenStreetMap…</div>}
         </section>
-      </section>
-      <footer className="footer"><span>BETTER INTERSECTIONS <i>·</i> MAKING EVERY JOURNEY A LITTLE SAFER</span><span>Map data © OpenStreetMap contributors</span></footer>
-    </main>
+
+        <aside className="planner">
+          <div className="planner-intro">
+            <h1>Plan a safer walk or ride</h1>
+            <p>Trails and quiet streets first, big roads last, within your time limit.</p>
+          </div>
+
+          <form className="planner-form" onSubmit={(event) => { event.preventDefault(); runRoute(); }}>
+            <div className="places">
+              <PlaceField id="origin" label="From" value={origin.label} selected={origin.selected}
+                icon={<span className="start-dot" />} placeholder="Search a place or address"
+                onChange={(text) => editPlace(setOrigin, text)} onSelect={(place) => selectPlace(setOrigin, place)} />
+              <button type="button" className="icon-button swap-button" aria-label="Swap start and destination"
+                onClick={() => { setOrigin(destination); setDestination(origin); setRoutes(null); }}>
+                <ArrowDownUp size={18} />
+              </button>
+              <PlaceField id="destination" label="To" value={destination.label} selected={destination.selected}
+                icon={<MapPin size={18} />} placeholder="Where are you headed?"
+                onChange={(text) => editPlace(setDestination, text)} onSelect={(place) => selectPlace(setDestination, place)} />
+            </div>
+
+            <fieldset className="field-group">
+              <legend>Travel by</legend>
+              <div className="segmented">
+                <button type="button" aria-pressed={mode === "walking"} onClick={() => changeOption(() => setMode("walking"))}>
+                  <Footprints size={18} aria-hidden="true" /> Walking
+                </button>
+                <button type="button" aria-pressed={mode === "biking"} onClick={() => changeOption(() => setMode("biking"))}>
+                  <Bike size={18} aria-hidden="true" /> Biking
+                </button>
+              </div>
+            </fieldset>
+
+            <div className="field-group">
+              <div className="budget-heading">
+                <label htmlFor="budget">Time limit</label>
+                <output htmlFor="budget">{budget} min</output>
+              </div>
+              <input id="budget" type="range" min="10" max="60" step="1" value={budget}
+                onChange={(event) => setBudget(Number(event.target.value))}
+                style={{ "--progress": `${((budget - 10) / 50) * 100}%` }} />
+              <div className="range-labels" aria-hidden="true"><span>10 min</span><span>60 min</span></div>
+            </div>
+
+            <fieldset className="field-group">
+              <legend>Plan for</legend>
+              <div className="toggles">
+                <button type="button" className="toggle" aria-pressed={afterDark} onClick={() => changeOption(() => setAfterDark(!afterDark))}>
+                  <Moon size={16} aria-hidden="true" /> After dark
+                </button>
+                <button type="button" className="toggle" aria-pressed={badWeather} onClick={() => changeOption(() => setBadWeather(!badWeather))}>
+                  <CloudRain size={16} aria-hidden="true" /> Rain or snow
+                </button>
+              </div>
+              {(afterDark || badWeather) && (
+                <p className="hint">
+                  {afterDark && "Unlit paths are avoided; paths with unknown lighting get a small penalty. "}
+                  {badWeather && "Unpaved surfaces are avoided and town-maintained paths are favoured. This is not live weather or plowing data."}
+                </p>
+              )}
+            </fieldset>
+
+            <button type="submit" className="primary-button" disabled={loading}>
+              {loading ? <><span className="loader" aria-hidden="true" /> Finding routes…</> : <><ShieldCheck size={18} aria-hidden="true" /> Find route</>}
+            </button>
+            {error && <div className="alert" role="alert"><TriangleAlert size={18} aria-hidden="true" /><span>{error}</span></div>}
+          </form>
+
+          <details className="about">
+            <summary>How routes are chosen <ChevronDown size={18} aria-hidden="true" /></summary>
+            <p>
+              The safer route prefers multi-use trails and paths, then sidewalks and quiet residential streets,
+              and avoids arterial roads and large intersections. Fast, wide roads and unsignalled crossings
+              of big roads count against a route. It never exceeds your time limit.
+            </p>
+            {routes?.data_note && <p>{routes.data_note}</p>}
+            {routes?.data_sources?.sources && (
+              <>
+                <p className="about-label">Data used for this route{usingFallback ? " (OpenStreetMap unavailable, using town data)" : ""}</p>
+                <ul className="sources">
+                  {routes.data_sources.sources.map((source) => (
+                    <li key={source.name}>
+                      <a href={source.url} target="_blank" rel="noreferrer">{source.name.replace("Oakville ", "")}</a>
+                      <span className={source.status === "available" ? "" : "source-unavailable"}>
+                        {source.status === "available" ? `${source.matched_route_segments} links` : "unavailable"}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            )}
+            <p className="fine-print">Safety scores, calories and CO₂ are estimates, not measured outcomes.</p>
+          </details>
+
+          <p className="credits">
+            Map data © OpenStreetMap contributors. Contains information licensed under the{" "}
+            <a href="https://www.oakville.ca/town-hall/plans-strategies/open-data/open-data-licence/" target="_blank" rel="noreferrer">
+              Open Government Licence — Town of Oakville
+            </a>.
+          </p>
+        </aside>
+      </main>
+    </div>
   );
 }
