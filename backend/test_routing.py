@@ -1,5 +1,7 @@
 import random
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import networkx as nx
@@ -330,6 +332,69 @@ class PerformanceRefactorTests(unittest.TestCase):
         self.assertEqual(graph.number_of_edges(), edges)
         self.assertNotIn("__route_origin__", graph)
         self.assertLessEqual(result["safest"]["minutes"], request.budget_minutes)
+
+
+class MapDataCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.origin = main.Point(label="Start", lat=43.444, lon=-79.669)
+        self.destination = main.Point(label="End", lat=43.445, lon=-79.668)
+        main.GRAPH_CACHE.clear()
+        main.CITY_CACHE.clear()
+        main._overpass_skip_until = 0.0
+
+    tearDown = setUp
+
+    def test_cached_layers_are_clipped_locally_without_download(self):
+        inside = {
+            "geometry": {"type": "LineString", "coordinates": [[-79.669, 43.444], [-79.668, 43.445]]},
+            "properties": {"STREET_NAME": "Inside", "SPEED_LIMIT": 40},
+        }
+        outside = {
+            "geometry": {"type": "LineString", "coordinates": [[-79.50, 43.60], [-79.49, 43.61]]},
+            "properties": {"STREET_NAME": "Outside", "SPEED_LIMIT": 40},
+        }
+        for name in main.CITY_LAYERS:
+            features = [inside, outside] if name == "Oakville road network" else []
+            main.CITY_CACHE[name] = [(main._feature_bounds(f), f) for f in features]
+
+        with (
+            patch.object(main.requests, "post", side_effect=main.requests.ConnectionError()),
+            patch.object(main, "_fetch_city_features", side_effect=AssertionError("downloaded")),
+        ):
+            graph, metadata = main._fetch_graph(self.origin, self.destination, "walking")
+
+        road = next(s for s in metadata["sources"] if s["name"] == "Oakville road network")
+        self.assertEqual(road["features"], 1)
+        self.assertGreater(graph.number_of_edges(), 0)
+
+    def test_overpass_is_skipped_during_cooldown_after_failure(self):
+        for name in main.CITY_LAYERS:
+            main.CITY_CACHE[name] = []
+        with patch.object(main.requests, "post", side_effect=main.requests.Timeout()) as post:
+            with self.assertRaises(main.HTTPException):
+                main._fetch_graph(self.origin, self.destination, "walking")
+            calls_after_failure = post.call_count
+            with self.assertRaises(main.HTTPException):
+                main._fetch_graph(self.origin, self.destination, "biking")
+
+        self.assertGreater(calls_after_failure, 0)
+        self.assertEqual(post.call_count, calls_after_failure)
+
+    def test_city_layer_round_trips_through_disk_cache(self):
+        name = "Oakville trails"
+        feature = {
+            "geometry": {"type": "LineString", "coordinates": [[-79.669, 43.444], [-79.668, 43.445]]},
+            "properties": {"ASSET_TYPE": "Multi-use"},
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(main, "CITY_CACHE_DIR", Path(directory)):
+                with patch.object(main, "_fetch_city_features", return_value=[feature]) as fetch:
+                    main._refresh_city_layer(name)
+                    main.CITY_CACHE.clear()
+                    main._refresh_city_layer(name)
+
+        self.assertEqual(fetch.call_count, 1)
+        self.assertEqual(len(main.CITY_CACHE[name]), 1)
 
 
 if __name__ == "__main__":

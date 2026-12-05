@@ -1,9 +1,14 @@
 import heapq
 import json
+import logging
 import math
 import os
+import threading
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 import networkx as nx
@@ -12,7 +17,16 @@ from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="Better Intersections API", version="1.0.0")
+logger = logging.getLogger("uvicorn.error")
+
+
+@asynccontextmanager
+async def _lifespan(_: FastAPI):
+    threading.Thread(target=_city_cache_worker, name="city-cache", daemon=True).start()
+    yield
+
+
+app = FastAPI(title="Better Intersections API", version="1.0.0", lifespan=_lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=os.getenv(
@@ -56,6 +70,15 @@ CITY_LAYERS = {
     ),
 }
 GRAPH_CACHE: dict[tuple[Any, ...], tuple[float, nx.DiGraph, dict[str, Any]]] = {}
+# Public Overpass servers often hang or fail; fail fast and stop retrying them for a while.
+OVERPASS_TIMEOUT_S = float(os.getenv("OVERPASS_TIMEOUT", "6"))
+OVERPASS_COOLDOWN_S = float(os.getenv("OVERPASS_COOLDOWN", "300"))
+_overpass_skip_until = 0.0
+# Town-wide copies of the Oakville layers, so route requests clip locally instead of downloading.
+CITY_CACHE_DIR = Path(os.getenv("CITY_CACHE_DIR", str(Path(__file__).parent / ".cache")))
+CITY_CACHE_MAX_AGE_S = float(os.getenv("CITY_CACHE_MAX_AGE_HOURS", "24")) * 3600
+CITY_CACHE: dict[str, list[tuple[tuple[float, float, float, float], dict[str, Any]]]] = {}
+CITY_CACHE_SAVED_AT: dict[str, float] = {}
 MAX_SAFETY_SEARCH_LABELS = 60_000
 NodeId = int | str | tuple[float, float]
 
@@ -100,16 +123,31 @@ def _bbox(origin: Point, destination: Point) -> tuple[float, float, float, float
 def _fetch_city_features(
     layer_url: str,
     out_fields: str,
-    bounds: tuple[float, float, float, float],
+    bounds: tuple[float, float, float, float] | None,
 ) -> list[dict[str, Any]]:
-    south, west, north, east = bounds
-    envelope = {
-        "xmin": west,
-        "ymin": south,
-        "xmax": east,
-        "ymax": north,
-        "spatialReference": {"wkid": 4326},
+    """Query an Oakville layer inside bounds, or the whole layer when bounds is None."""
+    params: dict[str, Any] = {
+        "where": "1=1",
+        "outFields": out_fields,
+        "outSR": 4326,
+        "returnGeometry": "true",
+        "f": "geojson",
     }
+    if bounds is not None:
+        south, west, north, east = bounds
+        envelope = {
+            "xmin": west,
+            "ymin": south,
+            "xmax": east,
+            "ymax": north,
+            "spatialReference": {"wkid": 4326},
+        }
+        params.update({
+            "geometry": json.dumps(envelope, separators=(",", ":")),
+            "geometryType": "esriGeometryEnvelope",
+            "inSR": 4326,
+            "spatialRel": "esriSpatialRelIntersects",
+        })
     features: list[dict[str, Any]] = []
     offset = 0
     page_size = 1000
@@ -117,19 +155,7 @@ def _fetch_city_features(
         try:
             response = requests.get(
                 f"{layer_url}/query",
-                params={
-                    "where": "1=1",
-                    "outFields": out_fields,
-                    "geometry": json.dumps(envelope, separators=(",", ":")),
-                    "geometryType": "esriGeometryEnvelope",
-                    "inSR": 4326,
-                    "outSR": 4326,
-                    "spatialRel": "esriSpatialRelIntersects",
-                    "returnGeometry": "true",
-                    "resultOffset": offset,
-                    "resultRecordCount": page_size,
-                    "f": "geojson",
-                },
+                params={**params, "resultOffset": offset, "resultRecordCount": page_size},
                 headers=HEADERS,
                 timeout=25,
             )
@@ -155,6 +181,101 @@ def _feature_lines(feature: dict[str, Any]) -> list[list[list[float]]]:
     if geometry.get("type") == "MultiLineString":
         return geometry.get("coordinates", [])
     return []
+
+
+def _feature_bounds(feature: dict[str, Any]) -> tuple[float, float, float, float] | None:
+    """(min_lon, min_lat, max_lon, max_lat) of a line feature, or None without coordinates."""
+    xs: list[float] = []
+    ys: list[float] = []
+    for line in _feature_lines(feature):
+        for coordinate in line:
+            if len(coordinate) >= 2:
+                xs.append(float(coordinate[0]))
+                ys.append(float(coordinate[1]))
+    if not xs:
+        return None
+    return min(xs), min(ys), max(xs), max(ys)
+
+
+def _city_cache_file(name: str) -> Path:
+    return CITY_CACHE_DIR / f"{name.lower().replace(' ', '_')}.json"
+
+
+def _load_city_layer_from_disk(name: str) -> tuple[list[dict[str, Any]], float] | None:
+    path = _city_cache_file(name)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    saved_at = payload.get("saved_at", 0)
+    if payload.get("url") != CITY_LAYERS[name][0] or time.time() - saved_at > CITY_CACHE_MAX_AGE_S:
+        return None
+    return payload.get("features", []), saved_at
+
+
+def _save_city_layer_to_disk(name: str, features: list[dict[str, Any]], saved_at: float) -> None:
+    path = _city_cache_file(name)
+    try:
+        CITY_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps({"url": CITY_LAYERS[name][0], "saved_at": saved_at, "features": features}),
+            encoding="utf-8",
+        )
+        temporary.replace(path)
+    except OSError as exc:
+        logger.warning("[CityCache] could not save %s to %s: %s", name, path, exc)
+
+
+def _refresh_city_layer(name: str) -> None:
+    from_disk = _load_city_layer_from_disk(name)
+    if from_disk is not None:
+        features, saved_at = from_disk
+        source = "disk"
+    else:
+        url, out_fields = CITY_LAYERS[name]
+        started = time.monotonic()
+        try:
+            features = _fetch_city_features(url, out_fields, None)
+        except RuntimeError as exc:
+            # Keep any older copy in memory; requests fall back to live per-area queries otherwise.
+            logger.warning("[CityCache] download failed for %s: %s", name, exc)
+            return
+        saved_at = time.time()
+        _save_city_layer_to_disk(name, features, saved_at)
+        source = f"download in {time.monotonic() - started:.1f}s"
+    indexed = [(bounds, feature) for feature in features if (bounds := _feature_bounds(feature))]
+    CITY_CACHE[name] = indexed
+    CITY_CACHE_SAVED_AT[name] = saved_at
+    logger.info("[CityCache] %s ready: %d features (%s)", name, len(indexed), source)
+
+
+def _city_cache_worker() -> None:
+    while True:
+        stale = [
+            name for name in CITY_LAYERS
+            if time.time() - CITY_CACHE_SAVED_AT.get(name, 0) > CITY_CACHE_MAX_AGE_S
+        ]
+        if stale:
+            with ThreadPoolExecutor(max_workers=len(stale)) as pool:
+                list(pool.map(_refresh_city_layer, stale))
+        missing = any(name not in CITY_CACHE for name in CITY_LAYERS)
+        time.sleep(120 if missing else min(3600, CITY_CACHE_MAX_AGE_S))
+
+
+def _cached_city_features(
+    name: str, bounds: tuple[float, float, float, float]
+) -> list[dict[str, Any]] | None:
+    """Features of a cached layer whose extent touches bounds; None when the layer isn't cached."""
+    indexed = CITY_CACHE.get(name)
+    if indexed is None:
+        return None
+    south, west, north, east = bounds
+    return [
+        feature
+        for (min_lon, min_lat, max_lon, max_lat), feature in indexed
+        if min_lon <= east and max_lon >= west and min_lat <= north and max_lat >= south
+    ]
 
 
 def _segment_index(
@@ -403,20 +524,32 @@ def _fetch_graph(origin: Point, destination: Point, mode: str) -> tuple[nx.DiGra
         os.getenv("OVERPASS_URL", "https://overpass-api.de/api/interpreter"),
         "https://overpass.kumi.systems/api/interpreter",
     ]
+    global _overpass_skip_until
     elements = None
-    last_error = None
-    for endpoint in dict.fromkeys(endpoints):
-        try:
-            response = requests.post(endpoint, data={"data": query}, headers=HEADERS, timeout=25)
-            response.raise_for_status()
-            payload = response.json()
-            if not isinstance(payload.get("elements"), list):
-                raise ValueError("OpenStreetMap returned no element list")
-            elements = payload["elements"]
-            if elements:
-                break
-        except (requests.RequestException, ValueError) as exc:
-            last_error = exc
+    last_error: Exception | None = None
+    if time.monotonic() < _overpass_skip_until:
+        last_error = RuntimeError("OpenStreetMap skipped after a recent failure.")
+        logger.info("[Overpass] skipped; cooling down after a recent failure")
+    else:
+        for endpoint in dict.fromkeys(endpoints):
+            try:
+                response = requests.post(
+                    endpoint, data={"data": query}, headers=HEADERS, timeout=OVERPASS_TIMEOUT_S
+                )
+                response.raise_for_status()
+                payload = response.json()
+                if not isinstance(payload.get("elements"), list):
+                    raise ValueError("OpenStreetMap returned no element list")
+                elements = payload["elements"]
+                if elements:
+                    break
+            except (requests.RequestException, ValueError) as exc:
+                last_error = exc
+        if not elements:
+            _overpass_skip_until = time.monotonic() + OVERPASS_COOLDOWN_S
+            logger.warning(
+                "[Overpass] no usable data (%s); skipping for %.0fs", last_error, OVERPASS_COOLDOWN_S
+            )
 
     nodes: dict[int, tuple[float, float]] = {}
     node_tags: dict[int, dict[str, str]] = {}
@@ -471,7 +604,9 @@ def _fetch_graph(origin: Point, destination: Point, mode: str) -> tuple[nx.DiGra
     source_errors: list[str] = []
     for name, (url, out_fields) in CITY_LAYERS.items():
         try:
-            features = _fetch_city_features(url, out_fields, (south, west, north, east))
+            features = _cached_city_features(name, (south, west, north, east))
+            if features is None:
+                features = _fetch_city_features(url, out_fields, (south, west, north, east))
             datasets[name] = features
             sources.append(
                 {
