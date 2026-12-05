@@ -8,6 +8,7 @@ from unittest.mock import patch
 import networkx as nx
 
 import main
+import storage
 
 # Keep tests away from the real near-miss database.
 _TEST_DATA = tempfile.TemporaryDirectory()
@@ -567,6 +568,55 @@ class HairpinTests(unittest.TestCase):
         graph.nodes["b2"]["point"] = (43.44030, -79.66960)
         self.assertEqual(main._trim_hairpins(view, ["a", "b", "tip", "tip2", "b2", "c"]),
                          ["a", "b", "tip", "tip2", "b2", "c"])
+
+
+class ServerlessDeploymentTests(unittest.TestCase):
+    def test_postgres_gets_its_placeholders_and_id_type(self):
+        executed = []
+
+        class FakeCursor:
+            rowcount = 1
+
+            def execute(self, sql, params):
+                executed.append((sql, params))
+
+            def fetchone(self):
+                return (7,)
+
+        class FakeConnection:
+            def cursor(self):
+                return FakeCursor()
+
+            def commit(self):
+                executed.append("commit")
+
+            def rollback(self):
+                executed.append("rollback")
+
+            def close(self):
+                pass
+
+        database = storage.Database(Path("unused"), "postgresql://example")
+        with patch.object(database, "_connect", return_value=FakeConnection()):
+            with database.transaction(["CREATE TABLE t (id {serial}, v TEXT)"]) as transaction:
+                new_id = transaction.insert("INSERT INTO t (v) VALUES (?)", ("x",))
+        self.assertEqual(new_id, 7)
+        self.assertEqual(executed[0], ("CREATE TABLE t (id BIGSERIAL PRIMARY KEY, v TEXT)", ()))
+        self.assertEqual(executed[1], ("INSERT INTO t (v) VALUES (%s) RETURNING id", ("x",)))
+        self.assertEqual(executed[-1], "commit")
+
+    def test_forwarded_ip_is_only_trusted_on_vercel(self):
+        request = SimpleNamespace(headers={"x-real-ip": "203.0.113.5"}, client=SimpleNamespace(host="10.0.0.1"))
+        with patch.object(main, "SERVERLESS", False):
+            self.assertEqual(main._client_address(request), "10.0.0.1")
+        with patch.object(main, "SERVERLESS", True):
+            self.assertEqual(main._client_address(request), "203.0.113.5")
+
+    def test_serverless_loads_missing_town_layers_during_the_request(self):
+        with patch.object(main, "SERVERLESS", True), patch.object(main, "CITY_CACHE_SAVED_AT", {}), \
+                patch.object(main, "_refresh_city_layer") as refresh:
+            main._ensure_city_cache()
+        self.assertEqual(sorted(call.args[0] for call in refresh.call_args_list), sorted(main.CITY_LAYERS))
 
 
 class NearMissTests(unittest.TestCase):

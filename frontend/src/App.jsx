@@ -5,7 +5,8 @@ import {
 } from "lucide-react";
 import { CircleMarker, MapContainer, Polyline, TileLayer, Tooltip, useMap, useMapEvents } from "react-leaflet";
 
-const API = import.meta.env.VITE_API_URL || "http://localhost:8000";
+// Same origin in production builds (e.g. Vercel serves /api); the local API server in development.
+const API = import.meta.env.VITE_API_URL ?? (import.meta.env.DEV ? "http://localhost:8000" : "");
 const OAKVILLE = [43.4443, -79.6666];
 const COMPACT_QUERY = "(max-width: 899px)";
 const SAFE_COLOR = "#2f6e53";

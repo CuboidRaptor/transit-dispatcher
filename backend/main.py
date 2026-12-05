@@ -3,7 +3,6 @@ import heapq
 import hmac
 import json
 import secrets
-import sqlite3
 import logging
 import math
 import os
@@ -11,7 +10,7 @@ import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -21,12 +20,19 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from storage import Database, Transaction, database_url
+
 logger = logging.getLogger("uvicorn.error")
+# On serverless hosts (Vercel) instances freeze between requests and only /tmp is writable, so
+# background threads are unreliable and caches load on demand.
+SERVERLESS = bool(os.getenv("VERCEL"))
+_WRITABLE_DIR = Path("/tmp/better-intersections") if SERVERLESS else Path(__file__).parent
 
 
 @asynccontextmanager
 async def _lifespan(_: FastAPI):
-    threading.Thread(target=_city_cache_worker, name="city-cache", daemon=True).start()
+    if not SERVERLESS:
+        threading.Thread(target=_city_cache_worker, name="city-cache", daemon=True).start()
     yield
 
 
@@ -79,7 +85,7 @@ OVERPASS_TIMEOUT_S = float(os.getenv("OVERPASS_TIMEOUT", "6"))
 OVERPASS_COOLDOWN_S = float(os.getenv("OVERPASS_COOLDOWN", "300"))
 _overpass_skip_until = 0.0
 # Town-wide copies of the Oakville layers, so route requests clip locally instead of downloading.
-CITY_CACHE_DIR = Path(os.getenv("CITY_CACHE_DIR", str(Path(__file__).parent / ".cache")))
+CITY_CACHE_DIR = Path(os.getenv("CITY_CACHE_DIR", str(_WRITABLE_DIR / ".cache")))
 CITY_CACHE_MAX_AGE_S = float(os.getenv("CITY_CACHE_MAX_AGE_HOURS", "24")) * 3600
 CITY_CACHE: dict[str, list[tuple[tuple[float, float, float, float], dict[str, Any]]]] = {}
 CITY_CACHE_SAVED_AT: dict[str, float] = {}
@@ -112,7 +118,7 @@ class NearMissReport(BaseModel):
 
 # Crowdsourced near misses. Each report adds risk to routes passing through its intersection;
 # three fresh reports roughly match a large arterial intersection (0.30-0.45).
-NEAR_MISS_DB = Path(os.getenv("NEAR_MISS_DB", str(Path(__file__).parent / ".data" / "near_misses.sqlite3")))
+NEAR_MISS_DB = Path(os.getenv("NEAR_MISS_DB", str(_WRITABLE_DIR / ".data" / "near_misses.sqlite3")))
 NEAR_MISS_RISK = 0.12
 NEAR_MISS_MAX_RISK = 0.6
 NEAR_MISS_HALF_LIFE_DAYS = 180
@@ -157,31 +163,20 @@ class _NearMissIndex:
 class NearMissStore:
     """SQLite-backed near-miss reports, keyed by the intersection they were snapped to."""
 
-    def __init__(self, path: Path) -> None:
-        self.path = path
+    SCHEMA = (
+        "CREATE TABLE IF NOT EXISTS near_misses (id {serial}, lat DOUBLE PRECISION NOT NULL, "
+        "lon DOUBLE PRECISION NOT NULL, created_at DOUBLE PRECISION NOT NULL, client TEXT NOT NULL)",
+        "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+    )
+
+    def __init__(self, path: Path, url: str | None = None) -> None:
+        self.database = Database(path, url)
         self.lock = threading.Lock()
         self._salt: bytes | None = None
         self._index: tuple[float, _NearMissIndex] | None = None
 
-    def _connect(self) -> sqlite3.Connection:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path)
-        connection.execute(
-            "CREATE TABLE IF NOT EXISTS near_misses ("
-            "id INTEGER PRIMARY KEY, lat REAL NOT NULL, lon REAL NOT NULL, "
-            "created_at REAL NOT NULL, client TEXT NOT NULL)"
-        )
-        connection.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
-        return connection
-
-    @contextmanager
     def _transaction(self):
-        connection = self._connect()
-        try:
-            with connection:  # Commits on success, rolls back on error.
-                yield connection
-        finally:
-            connection.close()
+        return self.database.transaction(self.SCHEMA)
 
     def client_key(self, address: str) -> str:
         """Salted hash of the client address, so raw IPs are never stored."""
@@ -191,15 +186,15 @@ class NearMissStore:
                 self._salt = configured.encode()
             else:
                 with self.lock, self._transaction() as connection:
-                    row = connection.execute("SELECT value FROM meta WHERE key = 'salt'").fetchone()
-                    if row is None:
-                        row = (secrets.token_hex(32),)
+                    rows = connection.query("SELECT value FROM meta WHERE key = 'salt'")
+                    row = rows[0] if rows else (secrets.token_hex(32),)
+                    if not rows:
                         connection.execute("INSERT INTO meta (key, value) VALUES ('salt', ?)", row)
                 self._salt = row[0].encode()
         return hmac.new(self._salt, address.encode(), hashlib.sha256).hexdigest()
 
-    def _rows(self, connection: sqlite3.Connection) -> list[tuple[int, float, float, float, str]]:
-        return connection.execute("SELECT id, lat, lon, created_at, client FROM near_misses").fetchall()
+    def _rows(self, connection: Transaction) -> list[tuple[int, float, float, float, str]]:
+        return connection.query("SELECT id, lat, lon, created_at, client FROM near_misses")
 
     @staticmethod
     def _weight(created_at: float, now: float) -> float:
@@ -242,14 +237,14 @@ class NearMissStore:
                 raise NearMissLimit("You already reported this intersection today.")
             if len(recent) >= NEAR_MISS_DAILY_LIMIT:
                 raise NearMissLimit("Daily report limit reached. Try again tomorrow.")
-            cursor = connection.execute(
+            report_id = connection.insert(
                 "INSERT INTO near_misses (lat, lon, created_at, client) VALUES (?, ?, ?, ?)",
                 (center[0], center[1], now, client),
             )
             count = sum(1 for row in rows if (row[1], row[2]) == center) + 1
         self._index = None
         return {
-            "id": cursor.lastrowid,
+            "id": report_id,
             "lat": center[0],
             "lon": center[1],
             "reports": count,
@@ -263,12 +258,14 @@ class NearMissStore:
             deleted = connection.execute(
                 "DELETE FROM near_misses WHERE id = ? AND client = ? AND created_at >= ?",
                 (report_id, client, now - NEAR_MISS_UNDO_S),
-            ).rowcount
+            )
         self._index = None
         return bool(deleted)
 
 
-NEAR_MISSES = NearMissStore(NEAR_MISS_DB)
+NEAR_MISSES = NearMissStore(NEAR_MISS_DB, database_url())
+if SERVERLESS and not database_url():
+    logger.warning("[NearMiss] no DATABASE_URL set; reports are kept in /tmp and will be lost")
 
 
 def _distance_m(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -434,6 +431,23 @@ def _city_cache_worker() -> None:
                 list(pool.map(_refresh_city_layer, stale))
         missing = any(name not in CITY_CACHE for name in CITY_LAYERS)
         time.sleep(120 if missing else min(3600, CITY_CACHE_MAX_AGE_S))
+
+
+_city_cache_lock = threading.Lock()
+
+
+def _ensure_city_cache() -> None:
+    """Serverless: load missing or stale layers during the request, since no worker thread runs."""
+    if not SERVERLESS:
+        return
+    with _city_cache_lock:
+        stale = [
+            name for name in CITY_LAYERS
+            if time.time() - CITY_CACHE_SAVED_AT.get(name, 0) > CITY_CACHE_MAX_AGE_S
+        ]
+        if stale:
+            with ThreadPoolExecutor(max_workers=len(stale)) as pool:
+                list(pool.map(_refresh_city_layer, stale))
 
 
 def _cached_city_features(
@@ -970,6 +984,7 @@ def _fetch_graph(origin: Point, destination: Point, mode: str) -> tuple[nx.DiGra
     datasets: dict[str, list[dict[str, Any]]] = {}
     sources: list[dict[str, Any]] = []
     source_errors: list[str] = []
+    _ensure_city_cache()
     for name, (url, out_fields) in CITY_LAYERS.items():
         try:
             features = _cached_city_features(name, (south, west, north, east))
@@ -1674,6 +1689,14 @@ def _find_intersection(graph: nx.Graph, point: tuple[float, float], max_distance
     return best
 
 
+def _client_address(request: Request) -> str:
+    # Behind Vercel's proxy every request comes from the proxy; Vercel sets x-real-ip to the real
+    # client. The header is only trusted there, since anyone can send it to a directly exposed server.
+    if SERVERLESS and request.headers.get("x-real-ip"):
+        return request.headers["x-real-ip"]
+    return request.client.host if request.client else "unknown"
+
+
 @app.post("/api/near-misses", status_code=201)
 def report_near_miss(report: NearMissReport, request: Request) -> dict[str, Any]:
     """Record a near miss at the intersection closest to the given spot.
@@ -1688,7 +1711,7 @@ def report_near_miss(report: NearMissReport, request: Request) -> dict[str, Any]
     if node is None:
         raise HTTPException(422, f"No intersection within {NEAR_MISS_SNAP_M:.0f} m of this spot.")
     lat, lon = graph.nodes[node]["point"]
-    client = NEAR_MISSES.client_key(request.client.host if request.client else "unknown")
+    client = NEAR_MISSES.client_key(_client_address(request))
     try:
         return NEAR_MISSES.add(lat, lon, client)
     except NearMissLimit as exc:
@@ -1698,7 +1721,7 @@ def report_near_miss(report: NearMissReport, request: Request) -> dict[str, Any]
 @app.delete("/api/near-misses/{report_id}", status_code=204)
 def undo_near_miss(report_id: int, request: Request) -> Response:
     """Undo a report. responses: 204 removed; 404 not yours, unknown, or undo window passed."""
-    client = NEAR_MISSES.client_key(request.client.host if request.client else "unknown")
+    client = NEAR_MISSES.client_key(_client_address(request))
     if not NEAR_MISSES.remove(report_id, client):
         raise HTTPException(404, "This report can no longer be undone.")
     return Response(status_code=204)
