@@ -596,6 +596,12 @@ export default function App() {
               Open Government Licence — Town of Oakville
             </a>.
           </p>
+          <p className="credits">
+            <a href={`${API}/api/planning-report.csv`}>
+              Download community safety report for planners (CSV)
+            </a>
+            {" "}· Community reports are unverified and self-selected.
+          </p>
         </aside>
       </main>
 

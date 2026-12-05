@@ -36,6 +36,12 @@ Oakville's official [Trails and Cycleways map](https://experience.arcgis.com/exp
 
 The Town also publishes [Snow Maintenance Zones](https://services5.arcgis.com/QJebCdoMf4PF8fJP/arcgis/rest/services/Snow_Maintenance_Zones/FeatureServer) (40 zone polygons when checked). These boundaries are not live plow traces or proof that a route is currently cleared, so the router does not treat them as such. Publicly viewable crossing/signal layers were not included in scoring because their catalog records do not establish an open-data reuse licence.
 
+## Community safety report for planners
+
+Download `/api/planning-report.csv` for intersection-level near-miss counts from the previous 365 days and nearby Town road, trail, sidewalk, and cycling-facility attributes when those GIS layers are cached. It includes rounded intersection coordinates and aggregated counts, but excludes reporter identifiers and individual report timestamps. Only intersections within 50 m of a mapped Town road are included. GIS proximity is context, not evidence that an asset caused a report or that infrastructure is absent when no nearby match is shown.
+
+Near-miss reports are voluntary, unverified, and self-selected. They are community signals for further investigation, not collision records, representative survey results, or a substitute for municipal safety analysis.
+
 ## What the data does not establish
 
 Safety scores are transparent heuristics, not validated collision-risk ratings. A search of the public Oakville ArcGIS catalog did not locate an authoritative collision-history layer or municipal street-lighting layer, so neither is used as if it existed. The after-dark option uses OpenStreetMap `lit` tags (missing tags mean unknown, not necessarily unlit). The weather option uses mapped trail/sidewalk surface and Oakville's maintenance-responsibility fields; it does not provide live weather, current plow positions, or guaranteed winter service. Traffic volume, slope/blind-hill risk, and pedestrian signal timing are also not established by the layers currently queried. CO₂ and calorie numbers are rough estimates, not measured outcomes.

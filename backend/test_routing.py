@@ -1,5 +1,6 @@
 import random
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -619,6 +620,49 @@ class NearMissTests(unittest.TestCase):
         self.assertNotIn("203.0.113.7", key)
         self.assertEqual(key, self.store.client_key("203.0.113.7"))
         self.assertNotEqual(key, self.store.client_key("203.0.113.8"))
+
+    def test_planning_hotspots_aggregate_only_the_previous_year(self):
+        now = 5_000_000.0
+        self.store.add(43.4420, -79.6710, "client-a", now=now)
+        self.store.add(43.4420, -79.6710, "client-b", now=now)
+        self.store.add(
+            43.4420,
+            -79.6710,
+            "client-c",
+            now=now - 366 * 86_400,
+        )
+
+        self.assertEqual(
+            self.store.planning_hotspots(now=now),
+            [{"lat": 43.4420, "lon": -79.6710, "reports": 2}],
+        )
+
+    def test_planning_report_exports_counts_and_nearby_town_context_only(self):
+        self.store.add(43.4420, -79.6710, "reporter-secret", now=time.time())
+        road = {
+            "geometry": {
+                "type": "LineString",
+                "coordinates": [[-79.6711, 43.4420], [-79.6709, 43.4420]],
+            },
+            "properties": {"STREET_NAME": "Main Street", "SPEED_LIMIT": 40},
+        }
+        with patch.dict(
+            main.CITY_CACHE,
+            {"Oakville road network": [(main._feature_bounds(road), road)]},
+            clear=True,
+        ):
+            response = main.download_planning_report()
+
+        report = response.body.decode("utf-8")
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("reports_last_365_days", report)
+        self.assertIn("Main Street", report)
+        self.assertIn("40", report)
+        self.assertNotIn("reporter-secret", report)
+        self.assertIn("unverified", report)
+
+    def test_csv_text_is_safe_to_open_in_spreadsheets(self):
+        self.assertEqual(main._csv_safe_text("=1+1"), "'=1+1")
 
     def test_safest_route_avoids_reported_intersection_and_score_drops(self):
         graph = self.twin_streets()

@@ -1,6 +1,8 @@
+import csv
 import hashlib
 import heapq
 import hmac
+import io
 import json
 import secrets
 import sqlite3
@@ -88,6 +90,10 @@ DEAD_END_SNAP_M = 12.0
 ISLAND_BRIDGE_M = 20.0
 MAX_SAFETY_SEARCH_LABELS = 60_000
 NodeId = int | str | tuple[float, float]
+SegmentIndex = dict[
+    tuple[int, int],
+    list[tuple[int, tuple[float, float], tuple[float, float], dict[str, Any]]],
+]
 
 
 class Point(BaseModel):
@@ -218,6 +224,26 @@ class NearMissStore:
         for zone in zones.values():
             zone["risk"] = min(NEAR_MISS_MAX_RISK, zone["risk"])
         return zones
+
+    def planning_hotspots(
+        self, now: float | None = None, window_days: int = 365
+    ) -> list[dict[str, Any]]:
+        now = time.time() if now is None else now
+        cutoff = now - window_days * 86_400
+        with self.lock, self._transaction() as connection:
+            rows = connection.execute(
+                "SELECT lat, lon FROM near_misses WHERE created_at >= ? AND created_at <= ?",
+                (cutoff, now),
+            ).fetchall()
+        counts: dict[tuple[float, float], int] = defaultdict(int)
+        for lat, lon in rows:
+            counts[(lat, lon)] += 1
+        return [
+            {"lat": lat, "lon": lon, "reports": count}
+            for (lat, lon), count in sorted(
+                counts.items(), key=lambda item: (-item[1], item[0][0], item[0][1])
+            )
+        ]
 
     def zone_index(self) -> _NearMissIndex:
         # Rebuilt at most once a minute so decay stays current without a query per request.
@@ -453,11 +479,8 @@ def _cached_city_features(
 
 def _segment_index(
     features: list[dict[str, Any]], cell_size: float = 0.002
-) -> dict[tuple[int, int], list[tuple[int, tuple[float, float], tuple[float, float], dict[str, Any]]]]:
-    index: dict[
-        tuple[int, int],
-        list[tuple[int, tuple[float, float], tuple[float, float], dict[str, Any]]],
-    ] = defaultdict(list)
+) -> SegmentIndex:
+    index: SegmentIndex = defaultdict(list)
     segment_id = 0
     for feature in features:
         properties = feature.get("properties") or {}
@@ -493,7 +516,7 @@ def _distance_to_segment_m(
 
 
 def _nearest_feature(
-    index: dict[tuple[int, int], list[tuple[int, tuple[float, float], tuple[float, float], dict[str, Any]]]],
+    index: SegmentIndex,
     point: tuple[float, float],
     max_distance_m: float,
     cell_size: float = 0.002,
@@ -1659,6 +1682,112 @@ def list_near_misses(
         for (lat, lon), zone in NEAR_MISSES.zones().items()
         if south <= lat <= north and west <= lon <= east
     ][:500]
+
+
+def _csv_safe_text(value: Any) -> str:
+    if value is None:
+        return ""
+    text = str(value).replace("\r", " ").replace("\n", " ").strip()
+    if text.startswith(("=", "+", "-", "@", "\t")):
+        return "'" + text
+    return text
+
+
+@app.get("/api/planning-report.csv")
+def download_planning_report() -> Response:
+    """Download recent community near-miss hotspots with nearby Town GIS context."""
+    now = time.time()
+    all_hotspots = NEAR_MISSES.planning_hotspots(now=now)
+    layer_indexes: dict[str, SegmentIndex] = {}
+    available_layers: list[str] = []
+    for name in CITY_LAYERS:
+        cached = CITY_CACHE.get(name)
+        if cached is None:
+            continue
+        available_layers.append(name)
+        layer_indexes[name] = _segment_index([feature for _, feature in cached])
+
+    road_index = layer_indexes.get("Oakville road network")
+    roads_by_hotspot: dict[tuple[float, float], dict[str, Any]] = {}
+    if road_index is not None:
+        for hotspot in all_hotspots:
+            point = (hotspot["lon"], hotspot["lat"])
+            road = _nearest_feature(road_index, point, 50)
+            if road is not None:
+                roads_by_hotspot[(hotspot["lat"], hotspot["lon"])] = road
+    hotspots = [
+        hotspot for hotspot in all_hotspots
+        if (hotspot["lat"], hotspot["lon"]) in roads_by_hotspot
+    ]
+    total_reports = sum(hotspot["reports"] for hotspot in hotspots)
+
+    output = io.StringIO(newline="")
+    writer = csv.writer(output)
+    writer.writerow(["Report", "Oakville community near-miss and infrastructure context"])
+    writer.writerow(["Generated UTC", time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now))])
+    writer.writerow(["Observation window", "Previous 365 days"])
+    writer.writerow(["Community-submitted reports", total_reports])
+    writer.writerow(["Reported intersections", len(hotspots)])
+    writer.writerow([
+        "Spatial scope",
+        "Only intersections within 50 m of a mapped Town road are included; unavailable road data yields no hotspots.",
+    ])
+    writer.writerow([
+        "Caveat",
+        "Reports are unverified and self-selected, not collision statistics or a representative survey.",
+    ])
+    writer.writerow([
+        "GIS context",
+        "Nearest mapped feature within 50 m; proximity does not establish cause or prove infrastructure is absent.",
+    ])
+    writer.writerow([])
+    writer.writerow(["Town of Oakville GIS source", "URL", "Cache status"])
+    for name, (url, _) in CITY_LAYERS.items():
+        writer.writerow([name, url, "available" if name in layer_indexes else "unavailable"])
+    writer.writerow([])
+    writer.writerow([
+        "intersection_latitude",
+        "intersection_longitude",
+        "reports_last_365_days",
+        "nearby_road_within_50m",
+        "road_speed_limit_kmh",
+        "nearby_trail_asset_within_50m",
+        "trail_surface",
+        "nearby_sidewalk_asset_within_50m",
+        "sidewalk_surface",
+        "nearby_cycling_facility_within_50m",
+        "available_town_gis_layers",
+    ])
+    for hotspot in hotspots:
+        point = (hotspot["lon"], hotspot["lat"])
+        road = roads_by_hotspot[(hotspot["lat"], hotspot["lon"])]
+        trail = _nearest_feature(layer_indexes.get("Oakville trails", {}), point, 50)
+        sidewalk = _nearest_feature(layer_indexes.get("Oakville sidewalks", {}), point, 50)
+        cycling = _nearest_feature(layer_indexes.get("Oakville cycling facilities", {}), point, 50)
+        speed_limit = road.get("SPEED_LIMIT", "")
+        if not isinstance(speed_limit, (int, float)):
+            speed_limit = _csv_safe_text(speed_limit)
+        writer.writerow([
+            round(hotspot["lat"], 5),
+            round(hotspot["lon"], 5),
+            hotspot["reports"],
+            _csv_safe_text(road.get("STREET_NAME")) if road else "",
+            speed_limit,
+            _csv_safe_text(trail.get("ASSET_TYPE")) if trail else "",
+            _csv_safe_text(trail.get("SURFACE_TYPE")) if trail else "",
+            _csv_safe_text(sidewalk.get("ASSET_TYPE")) if sidewalk else "",
+            _csv_safe_text(sidewalk.get("SURFACE_TYPE")) if sidewalk else "",
+            _csv_safe_text(cycling.get("type_bk")) if cycling else "",
+            "; ".join(available_layers),
+        ])
+    return Response(
+        content=output.getvalue(),
+        media_type="text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": 'attachment; filename="oakville-community-safety-report.csv"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 @app.get("/api/health")
