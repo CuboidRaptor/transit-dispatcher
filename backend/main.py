@@ -1,0 +1,854 @@
+import heapq
+import json
+import math
+import os
+import time
+from collections import defaultdict
+from typing import Any
+
+import networkx as nx
+import requests
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+
+app = FastAPI(title="Better Intersections API", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=os.getenv(
+        "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(","),
+    allow_methods=["GET", "POST"],
+    allow_headers=["*"],
+)
+
+contact_email = os.getenv("OSM_CONTACT_EMAIL")
+HEADERS = {
+    "User-Agent": (
+        f"BetterIntersections/1.0 (local Oakville route planner; contact: {contact_email})"
+        if contact_email
+        else "BetterIntersections/1.0 (local Oakville route planner)"
+    ),
+    "Accept": "application/json",
+}
+OSM_HIGHWAYS = (
+    "footway|path|cycleway|pedestrian|residential|living_street|service|"
+    "tertiary|tertiary_link|secondary|secondary_link|primary|primary_link|"
+    "unclassified|track|steps"
+)
+BLOCKED = {"motorway", "motorway_link", "trunk", "trunk_link", "construction"}
+CITY_LAYERS = {
+    "Oakville trails": (
+        "https://maps.oakville.ca/oakgis/rest/services/ArcGISOnline/AGO_Accessibility/MapServer/6",
+        "ASSET_TYPE,SURFACE_TYPE,WINTERMAINTENANCE",
+    ),
+    "Oakville sidewalks": (
+        "https://maps.oakville.ca/oakgis/rest/services/ArcGISOnline/AGO_OpenData/MapServer/23",
+        "ASSET_TYPE,SURFACE_TYPE,WINTERMAINTENANCE",
+    ),
+    "Oakville cycling facilities": (
+        "https://maps.oakville.ca/oakgis/rest/services/SBS/Transport_Cycling_Facilities/FeatureServer/2",
+        "type_bk",
+    ),
+    "Oakville road network": (
+        "https://maps.oakville.ca/oakgis/rest/services/SBS/Road_Segments/FeatureServer/21",
+        "STREET_NAME,SPEED_LIMIT,ONEWAY",
+    ),
+}
+GRAPH_CACHE: dict[tuple[Any, ...], tuple[float, nx.DiGraph, dict[str, Any]]] = {}
+MAX_SAFETY_SEARCH_LABELS = 60_000
+NodeId = int | str | tuple[float, float]
+
+
+class Point(BaseModel):
+    lat: float = Field(ge=-90, le=90)
+    lon: float = Field(ge=-180, le=180)
+    label: str = Field(min_length=1, max_length=200)
+
+
+class RouteRequest(BaseModel):
+    origin: Point
+    destination: Point
+    mode: str = Field(pattern="^(walking|biking)$")
+    budget_minutes: int = Field(ge=5, le=120)
+    after_dark: bool = False
+    bad_weather: bool = False
+
+
+def _distance_m(a: tuple[float, float], b: tuple[float, float]) -> float:
+    lat1, lon1 = map(math.radians, a)
+    lat2, lon2 = map(math.radians, b)
+    dlat, dlon = lat2 - lat1, lon2 - lon1
+    hav = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon / 2) ** 2
+    return 6_371_000 * 2 * math.atan2(math.sqrt(hav), math.sqrt(1 - hav))
+
+
+def _bbox(origin: Point, destination: Point) -> tuple[float, float, float, float]:
+    direct_m = _distance_m((origin.lat, origin.lon), (destination.lat, destination.lon))
+    if direct_m > 12_000:
+        raise HTTPException(422, "For this demo, choose places within 12 km of each other.")
+    margin = max(0.008, min(0.04, direct_m / 111_000 * 0.65))
+    lat_delta = margin
+    lon_delta = margin / max(0.3, math.cos(math.radians((origin.lat + destination.lat) / 2)))
+    south = min(origin.lat, destination.lat) - lat_delta
+    west = min(origin.lon, destination.lon) - lon_delta
+    north = max(origin.lat, destination.lat) + lat_delta
+    east = max(origin.lon, destination.lon) + lon_delta
+    return south, west, north, east
+
+
+def _fetch_city_features(
+    layer_url: str,
+    out_fields: str,
+    bounds: tuple[float, float, float, float],
+) -> list[dict[str, Any]]:
+    south, west, north, east = bounds
+    envelope = {
+        "xmin": west,
+        "ymin": south,
+        "xmax": east,
+        "ymax": north,
+        "spatialReference": {"wkid": 4326},
+    }
+    features: list[dict[str, Any]] = []
+    offset = 0
+    page_size = 1000
+    while True:
+        try:
+            response = requests.get(
+                f"{layer_url}/query",
+                params={
+                    "where": "1=1",
+                    "outFields": out_fields,
+                    "geometry": json.dumps(envelope, separators=(",", ":")),
+                    "geometryType": "esriGeometryEnvelope",
+                    "inSR": 4326,
+                    "outSR": 4326,
+                    "spatialRel": "esriSpatialRelIntersects",
+                    "returnGeometry": "true",
+                    "resultOffset": offset,
+                    "resultRecordCount": page_size,
+                    "f": "geojson",
+                },
+                headers=HEADERS,
+                timeout=25,
+            )
+            response.raise_for_status()
+            payload = response.json()
+        except (requests.RequestException, ValueError) as exc:
+            raise RuntimeError(f"Oakville GIS layer request failed: {layer_url}") from exc
+        if payload.get("error"):
+            raise RuntimeError(f"Oakville GIS rejected a query for: {layer_url}")
+        page = payload.get("features", [])
+        if not isinstance(page, list):
+            raise RuntimeError(f"Oakville GIS returned invalid features for: {layer_url}")
+        features.extend(page)
+        if not payload.get("exceededTransferLimit") or not page:
+            return features
+        offset += len(page)
+
+
+def _feature_lines(feature: dict[str, Any]) -> list[list[list[float]]]:
+    geometry = feature.get("geometry") or {}
+    if geometry.get("type") == "LineString":
+        return [geometry.get("coordinates", [])]
+    if geometry.get("type") == "MultiLineString":
+        return geometry.get("coordinates", [])
+    return []
+
+
+def _segment_index(
+    features: list[dict[str, Any]], cell_size: float = 0.002
+) -> dict[tuple[int, int], list[tuple[int, tuple[float, float], tuple[float, float], dict[str, Any]]]]:
+    index: dict[
+        tuple[int, int],
+        list[tuple[int, tuple[float, float], tuple[float, float], dict[str, Any]]],
+    ] = defaultdict(list)
+    segment_id = 0
+    for feature in features:
+        properties = feature.get("properties") or {}
+        for line in _feature_lines(feature):
+            for first, second in zip(line, line[1:]):
+                if len(first) < 2 or len(second) < 2:
+                    continue
+                a = (float(first[0]), float(first[1]))
+                b = (float(second[0]), float(second[1]))
+                min_x, max_x = sorted((a[0], b[0]))
+                min_y, max_y = sorted((a[1], b[1]))
+                for x_cell in range(math.floor(min_x / cell_size), math.floor(max_x / cell_size) + 1):
+                    for y_cell in range(math.floor(min_y / cell_size), math.floor(max_y / cell_size) + 1):
+                        index[(x_cell, y_cell)].append((segment_id, a, b, properties))
+                segment_id += 1
+    return index
+
+
+def _distance_to_segment_m(
+    point: tuple[float, float], a: tuple[float, float], b: tuple[float, float]
+) -> float:
+    latitude = math.radians(point[1])
+    x_scale = 111_320 * math.cos(latitude)
+    px, py = 0.0, 0.0
+    ax, ay = (a[0] - point[0]) * x_scale, (a[1] - point[1]) * 111_320
+    bx, by = (b[0] - point[0]) * x_scale, (b[1] - point[1]) * 111_320
+    dx, dy = bx - ax, by - ay
+    length_squared = dx * dx + dy * dy
+    if length_squared == 0:
+        return math.hypot(ax, ay)
+    fraction = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / length_squared))
+    return math.hypot(ax + fraction * dx, ay + fraction * dy)
+
+
+def _nearest_feature(
+    index: dict[tuple[int, int], list[tuple[int, tuple[float, float], tuple[float, float], dict[str, Any]]]],
+    point: tuple[float, float],
+    max_distance_m: float,
+    cell_size: float = 0.002,
+) -> dict[str, Any] | None:
+    x_cell, y_cell = math.floor(point[0] / cell_size), math.floor(point[1] / cell_size)
+    seen: set[int] = set()
+    nearest: dict[str, Any] | None = None
+    best_distance = max_distance_m
+    for x in range(x_cell - 1, x_cell + 2):
+        for y in range(y_cell - 1, y_cell + 2):
+            for segment_id, a, b, properties in index.get((x, y), []):
+                if segment_id in seen:
+                    continue
+                seen.add(segment_id)
+                distance = _distance_to_segment_m(point, a, b)
+                if distance < best_distance:
+                    best_distance = distance
+                    nearest = properties
+    return nearest
+
+
+def _attach_city_attributes(
+    graph: nx.DiGraph,
+    datasets: dict[str, list[dict[str, Any]]],
+) -> dict[str, int]:
+    indexes = {
+        name: _segment_index(features)
+        for name, features in datasets.items()
+        if name != "Oakville trails" or features
+    }
+    matched = {name: 0 for name in indexes}
+    for start, end, edge in graph.edges(data=True):
+        a = graph.nodes[start]["point"]
+        b = graph.nodes[end]["point"]
+        midpoint = ((a[1] + b[1]) / 2, (a[0] + b[0]) / 2)
+        tags = edge["tags"]
+        for name, max_distance in (
+            ("Oakville trails", 10),
+            ("Oakville sidewalks", 14),
+            ("Oakville cycling facilities", 10),
+            ("Oakville road network", 18),
+        ):
+            feature = _nearest_feature(indexes.get(name, {}), midpoint, max_distance)
+            if feature is None:
+                continue
+            matched[name] += 1
+            if name == "Oakville trails":
+                tags["oakville:trail_asset_type"] = str(feature.get("ASSET_TYPE") or "")
+                tags["oakville:trail_surface"] = str(feature.get("SURFACE_TYPE") or "")
+                tags["oakville:winter_maintenance"] = str(
+                    feature.get("WINTERMAINTENANCE") or ""
+                )
+                tags["oakville:trail_status"] = str(feature.get("STATUS") or "")
+            elif name == "Oakville sidewalks":
+                tags["oakville:sidewalk"] = str(feature.get("ASSET_TYPE") or "yes")
+                tags["oakville:sidewalk_surface"] = str(feature.get("SURFACE_TYPE") or "")
+                tags["oakville:sidewalk_winter_maintenance"] = str(
+                    feature.get("WINTERMAINTENANCE") or ""
+                )
+            elif name == "Oakville cycling facilities":
+                tags["oakville:cycle_facility"] = str(feature.get("type_bk") or "")
+            elif name == "Oakville road network":
+                speed_limit = feature.get("SPEED_LIMIT")
+                if isinstance(speed_limit, (int, float)):
+                    tags["oakville:speed_limit"] = int(speed_limit)
+                tags["oakville:street_name"] = str(feature.get("STREET_NAME") or "")
+    return matched
+
+
+def _add_city_edge(
+    graph: nx.DiGraph,
+    start: tuple[float, float],
+    end: tuple[float, float],
+    length: float,
+    tags: dict[str, Any],
+) -> None:
+    if graph.has_edge(start, end):
+        edge = graph[start][end]
+        edge["length"] = min(edge["length"], length)
+        edge["tags"].update({key: value for key, value in tags.items() if value not in (None, "")})
+    else:
+        graph.add_edge(start, end, length=length, tags=dict(tags))
+
+
+def _city_feature_tags(source: str, properties: dict[str, Any]) -> dict[str, Any]:
+    if source == "Oakville trails":
+        return {
+            "highway": "path",
+            "oakville:trail_asset_type": properties.get("ASSET_TYPE", ""),
+            "oakville:trail_surface": properties.get("SURFACE_TYPE", ""),
+            "oakville:winter_maintenance": properties.get("WINTERMAINTENANCE", ""),
+        }
+    if source == "Oakville sidewalks":
+        return {
+            "highway": "footway",
+            "oakville:sidewalk": properties.get("ASSET_TYPE") or "Sidewalk",
+            "oakville:sidewalk_surface": properties.get("SURFACE_TYPE", ""),
+            "oakville:sidewalk_winter_maintenance": properties.get("WINTERMAINTENANCE", ""),
+        }
+    if source == "Oakville cycling facilities":
+        return {
+            "highway": "cycleway",
+            "oakville:cycle_facility": properties.get("type_bk", ""),
+        }
+    speed_limit = properties.get("SPEED_LIMIT")
+    return {
+        "highway": "primary" if isinstance(speed_limit, (int, float)) and speed_limit >= 60 else "residential",
+        "oakville:speed_limit": speed_limit,
+        "oakville:street_name": properties.get("STREET_NAME", ""),
+    }
+
+
+def _build_city_graph(
+    datasets: dict[str, list[dict[str, Any]]], mode: str
+) -> tuple[nx.DiGraph, dict[str, int]]:
+    graph = nx.DiGraph()
+    endpoint_sources: dict[tuple[float, float], set[str]] = defaultdict(set)
+    edge_counts = {name: 0 for name in datasets}
+
+    for source, features in datasets.items():
+        for feature in features:
+            properties = feature.get("properties") or {}
+            asset_type = properties.get("ASSET_TYPE")
+            facility_type = properties.get("type_bk")
+            if source == "Oakville sidewalks" and mode == "biking":
+                continue
+            if source == "Oakville cycling facilities" and mode != "biking":
+                continue
+            if source == "Oakville trails" and (
+                asset_type in {"Service Access", "On Road"}
+                or mode == "biking" and asset_type not in {"Multi-use", "Crosstown or Corridor"}
+            ):
+                continue
+            if source == "Oakville cycling facilities" and facility_type not in {
+                "Bike Lane", "Buffered Bike Lane", "Paved Shoulder", "Sharrow", "Signed Route",
+            }:
+                continue
+
+            tags = _city_feature_tags(source, properties)
+            for line in _feature_lines(feature):
+                points = [
+                    (round(float(coordinate[0]), 6), round(float(coordinate[1]), 6))
+                    for coordinate in line
+                    if len(coordinate) >= 2
+                ]
+                if len(points) < 2:
+                    continue
+                for lon, lat in points:
+                    graph.add_node((lon, lat), point=(lat, lon), tags={})
+                endpoint_sources[points[0]].add(source)
+                endpoint_sources[points[-1]].add(source)
+                oneway = str(properties.get("ONEWAY") or "").upper()
+                for start, end in zip(points, points[1:]):
+                    length = _distance_m((start[1], start[0]), (end[1], end[0]))
+                    if not length:
+                        continue
+                    _add_city_edge(graph, start, end, length, tags)
+                    edge_counts[source] += 1
+                    if mode == "walking" or source != "Oakville road network" or oneway != "FT":
+                        _add_city_edge(graph, end, start, length, tags)
+                    if mode == "biking" and source == "Oakville road network" and oneway == "FT":
+                        continue
+
+    cell_size = 0.0001
+    endpoint_buckets: dict[tuple[int, int], list[tuple[float, float]]] = defaultdict(list)
+    for endpoint in endpoint_sources:
+        cell = (math.floor(endpoint[0] / cell_size), math.floor(endpoint[1] / cell_size))
+        endpoint_buckets[cell].append(endpoint)
+
+    connected: set[tuple[tuple[float, float], tuple[float, float]]] = set()
+    for start in endpoint_sources:
+        x_cell, y_cell = math.floor(start[0] / cell_size), math.floor(start[1] / cell_size)
+        for x in range(x_cell - 1, x_cell + 2):
+            for y in range(y_cell - 1, y_cell + 2):
+                for end in endpoint_buckets.get((x, y), []):
+                    pair = tuple(sorted((start, end)))
+                    if start == end or pair in connected:
+                        continue
+                    connected.add(pair)
+                    distance = _distance_m((start[1], start[0]), (end[1], end[0]))
+                    if distance <= 8:
+                        connector_tags = {"highway": "residential", "oakville:network_connector": True}
+                        _add_city_edge(graph, start, end, distance, connector_tags)
+                        _add_city_edge(graph, end, start, distance, connector_tags)
+
+    return graph, edge_counts
+
+
+def _fetch_graph(origin: Point, destination: Point, mode: str) -> tuple[nx.DiGraph, dict[str, Any]]:
+    south, west, north, east = _bbox(origin, destination)
+    cache_key = (mode, round(south, 5), round(west, 5), round(north, 5), round(east, 5))
+    cached = GRAPH_CACHE.get(cache_key)
+    if cached and cached[0] > time.monotonic():
+        return cached[1], cached[2]
+
+    query = (
+        f'[out:json][timeout:25];way["highway"~"^({OSM_HIGHWAYS})"]'
+        f'({south},{west},{north},{east});out body;>;out body qt;'
+    )
+    endpoints = [
+        os.getenv("OVERPASS_URL", "https://overpass-api.de/api/interpreter"),
+        "https://overpass.kumi.systems/api/interpreter",
+    ]
+    elements = None
+    last_error = None
+    for endpoint in dict.fromkeys(endpoints):
+        try:
+            response = requests.post(endpoint, data={"data": query}, headers=HEADERS, timeout=25)
+            response.raise_for_status()
+            payload = response.json()
+            if not isinstance(payload.get("elements"), list):
+                raise ValueError("OpenStreetMap returned no element list")
+            elements = payload["elements"]
+            if elements:
+                break
+        except (requests.RequestException, ValueError) as exc:
+            last_error = exc
+
+    nodes: dict[int, tuple[float, float]] = {}
+    node_tags: dict[int, dict[str, str]] = {}
+    ways: list[dict[str, Any]] = []
+    for element in elements or []:
+        if element.get("type") == "node":
+            nodes[element["id"]] = (element["lat"], element["lon"])
+            node_tags[element["id"]] = element.get("tags", {})
+        elif element.get("type") == "way":
+            ways.append(element)
+
+    graph = nx.DiGraph()
+    for way in ways:
+        tags = way.get("tags", {})
+        road = tags.get("highway", "")
+        if road in BLOCKED or tags.get("access") in {"no", "private"}:
+            continue
+        if mode == "walking" and tags.get("foot") == "no":
+            continue
+        if mode == "biking" and tags.get("bicycle") == "no":
+            continue
+        ids = way.get("nodes", [])
+        for start, end in zip(ids, ids[1:]):
+            if start not in nodes or end not in nodes:
+                continue
+            length = _distance_m(nodes[start], nodes[end])
+            if not length:
+                continue
+            graph.add_node(start, point=nodes[start], tags=node_tags.get(start, {}))
+            graph.add_node(end, point=nodes[end], tags=node_tags.get(end, {}))
+            graph.add_edge(start, end, length=length, tags=dict(tags))
+            cycleway_types = {
+                tags.get("cycleway"),
+                tags.get("cycleway:left"),
+                tags.get("cycleway:right"),
+                tags.get("cycleway:both"),
+            }
+            opposite_cycleway = bool(
+                cycleway_types.intersection({"opposite", "opposite_lane", "opposite_track"})
+            )
+            bicycle_oneway = tags.get("oneway:bicycle")
+            if bicycle_oneway is None:
+                bicycle_oneway = "no" if opposite_cycleway else tags.get("oneway", "no")
+            if mode == "walking" or bicycle_oneway in {"no", "0", "false", ""}:
+                graph.add_edge(end, start, length=length, tags=dict(tags))
+            elif bicycle_oneway in {"-1", "reverse"}:
+                graph.add_edge(end, start, length=length, tags=dict(tags))
+                graph.remove_edge(start, end)
+
+    datasets: dict[str, list[dict[str, Any]]] = {}
+    sources: list[dict[str, Any]] = []
+    source_errors: list[str] = []
+    for name, (url, out_fields) in CITY_LAYERS.items():
+        try:
+            features = _fetch_city_features(url, out_fields, (south, west, north, east))
+            datasets[name] = features
+            sources.append(
+                {
+                    "name": name,
+                    "url": url,
+                    "features": len(features),
+                    "matched_route_segments": 0,
+                    "status": "available",
+                }
+            )
+        except RuntimeError as exc:
+            source_errors.append(str(exc))
+            sources.append(
+                {
+                    "name": name,
+                    "url": url,
+                    "features": 0,
+                    "matched_route_segments": 0,
+                    "status": "unavailable",
+                }
+            )
+    if graph:
+        matched = _attach_city_attributes(graph, datasets)
+        routing_network = "OpenStreetMap with Oakville GIS overlays"
+        osm_start = _nearest_node(graph, (origin.lat, origin.lon))
+        osm_end = _nearest_node(graph, (destination.lat, destination.lon))
+        if not nx.has_path(graph, osm_start, osm_end):
+            city_graph, city_matched = _build_city_graph(datasets, mode)
+            if city_graph:
+                city_start = _nearest_node(city_graph, (origin.lat, origin.lon))
+                city_end = _nearest_node(city_graph, (destination.lat, destination.lon))
+                if nx.has_path(city_graph, city_start, city_end):
+                    graph, matched = city_graph, city_matched
+                    routing_network = "Oakville GIS network (OpenStreetMap disconnected)"
+                    source_errors.append(
+                        "OpenStreetMap routing graph was disconnected; using Oakville GIS features."
+                    )
+    else:
+        if last_error is None:
+            last_error = RuntimeError("OpenStreetMap returned no routable ways.")
+        source_errors.append("OpenStreetMap routing data unavailable; using Oakville GIS features.")
+        graph, matched = _build_city_graph(datasets, mode)
+        routing_network = "Oakville GIS network (OpenStreetMap unavailable)"
+    if not graph:
+        raise HTTPException(
+            503,
+            "No route network could be loaded from OpenStreetMap or the Town of Oakville GIS services.",
+        ) from last_error
+    for source in sources:
+        source["matched_route_segments"] = matched.get(source["name"], 0)
+    now = time.monotonic()
+    metadata = {
+        "sources": sources,
+        "source_errors": source_errors,
+        "routing_network": routing_network,
+        "attribution": "Contains information licensed under the Open Government Licence — Town of Oakville.",
+        "collision_data_available": False,
+    }
+    GRAPH_CACHE[cache_key] = (now + 600, graph, metadata)
+    for key, (expires_at, _, _) in list(GRAPH_CACHE.items()):
+        if expires_at <= now:
+            del GRAPH_CACHE[key]
+    return graph, metadata
+
+
+def _nearest_node(graph: nx.Graph, point: tuple[float, float]) -> NodeId:
+    return min(graph.nodes, key=lambda node: _distance_m(graph.nodes[node]["point"], point))
+
+
+def _edge_cost(
+    data: dict[str, Any], mode: str, after_dark: bool, bad_weather: bool
+) -> tuple[float, float]:
+    tags = data["tags"]
+    road = tags.get("highway", "")
+    cycleway_types = {
+        tags.get("cycleway"),
+        tags.get("cycleway:left"),
+        tags.get("cycleway:right"),
+        tags.get("cycleway:both"),
+    }
+    protected = bool(cycleway_types.intersection({"track", "separate"})) or tags.get(
+        "cycleway:buffer"
+    ) == "yes"
+    city_trail_type = tags.get("oakville:trail_asset_type", "")
+    city_trail = city_trail_type in {
+        "Multi-use",
+        "Park Walkway",
+        "Woodland Trail",
+        "Crosstown or Corridor",
+        "Accessway",
+    }
+    city_bike_trail = city_trail_type in {"Multi-use", "Crosstown or Corridor"}
+    city_cycle_facility = tags.get("oakville:cycle_facility", "")
+    city_protected_lane = city_cycle_facility == "Buffered Bike Lane"
+    trail = road in {"path", "footway", "pedestrian", "track"} or city_trail
+    residential = road in {"residential", "living_street", "service", "unclassified"}
+    if mode == "biking" and city_trail and not city_bike_trail:
+        trail = road in {"path", "footway", "pedestrian", "track"}
+    risk = 0.25 if city_bike_trail else 0.30 if trail else 0.38 if city_protected_lane else 0.45 if protected else 0.65 if residential else 1.0
+    if city_cycle_facility == "Bike Lane":
+        risk = min(risk, 0.62)
+    elif city_cycle_facility == "Paved Shoulder":
+        risk = min(risk, 0.76)
+    elif city_cycle_facility in {"Sharrow", "Signed Route"}:
+        risk = min(risk, 0.86)
+    if mode == "walking" and (
+        tags.get("sidewalk") not in {None, "no"} or tags.get("oakville:sidewalk")
+    ):
+        risk *= 0.82
+    local_speed_limit = tags.get("oakville:speed_limit")
+    osm_speed_limit = tags.get("maxspeed", "").rstrip(" km/h")
+    speed_limit = local_speed_limit if local_speed_limit is not None else osm_speed_limit
+    if str(speed_limit).isdigit() and int(speed_limit) >= 60:
+        risk *= 2.0
+    elif road in {"primary", "primary_link", "secondary", "secondary_link"} and not protected:
+        risk *= 1.45
+    if tags.get("lanes", "").isdigit() and int(tags["lanes"]) >= 4 and not protected:
+        risk *= 1.35
+
+    surface = tags.get("oakville:trail_surface") or tags.get("oakville:sidewalk_surface") or tags.get("surface", "")
+    paved = surface.lower() in {
+        "asphalt", "concrete", "paving_stones", "concrete:plates",
+        "paving stone", "interlock",
+    }
+    lighting = tags.get("lit")
+    if after_dark and trail and lighting == "no":
+        risk *= 2.0
+    elif after_dark and trail and lighting not in {"yes", "no"}:
+        risk *= 1.25
+    if bad_weather and not paved and surface:
+        risk *= 1.65
+    if bad_weather and trail and lighting == "no":
+        risk *= 1.2
+    if bad_weather:
+        winter_maintenance = (
+            tags.get("oakville:winter_maintenance")
+            or tags.get("oakville:sidewalk_winter_maintenance")
+            or ""
+        )
+        if winter_maintenance.lower() in {"works operations", "parks and open space"}:
+            risk *= 0.85
+
+    if mode == "walking":
+        speed = 4.8 if road in {"footway", "pedestrian", "path"} else 4.5
+    else:
+        speed = 17.0 if city_protected_lane else 15.0 if protected or city_cycle_facility == "Bike Lane" or road in {"cycleway", "residential", "living_street"} else 13.0
+        if road in {"steps", "footway"}:
+            speed = 4.0
+    if bad_weather and not paved:
+        speed *= 0.8
+    return risk, speed
+
+
+def _node_risk(node_data: dict[str, Any], degree: int) -> float:
+    tags = node_data.get("tags", {})
+    if tags.get("highway") == "traffic_signals" or tags.get("crossing") in {"traffic_signals", "signals"}:
+        return 0.015
+    if tags.get("bridge") == "yes" or tags.get("tunnel") == "yes":
+        return 0.008
+    return 0.10 if degree >= 4 else 0.035 if degree == 3 else 0.008
+
+
+def _edge_metrics(
+    graph: nx.Graph, start: NodeId, end: NodeId, mode: str, after_dark: bool, bad_weather: bool
+) -> tuple[float, float]:
+    edge = graph[start][end]
+    risk_factor, speed_kmh = _edge_cost(edge, mode, after_dark, bad_weather)
+    distance = edge["length"]
+    risk = distance / 1000 * risk_factor + _node_risk(graph.nodes[end], graph.degree[end])
+    minutes = distance / (speed_kmh * 1000 / 60)
+    return minutes, risk
+
+
+def _fastest_path(
+    graph: nx.Graph, start: NodeId, end: NodeId, mode: str, after_dark: bool, bad_weather: bool
+) -> list[NodeId]:
+    def weight(a: NodeId, b: NodeId, data: dict[str, Any]) -> float:
+        return _edge_metrics(graph, a, b, mode, after_dark, bad_weather)[0]
+
+    try:
+        return nx.shortest_path(graph, start, end, weight=weight)
+    except (nx.NetworkXNoPath, nx.NodeNotFound) as exc:
+        raise HTTPException(422, "No walkable or bikeable route was found between those places.") from exc
+
+
+def _safest_path(
+    graph: nx.Graph,
+    start: NodeId,
+    end: NodeId,
+    mode: str,
+    after_dark: bool,
+    bad_weather: bool,
+    budget: float,
+) -> list[NodeId]:
+    fastest_path = _fastest_path(graph, start, end, mode, after_dark, bad_weather)
+    fastest_minutes = sum(
+        _edge_metrics(graph, a, b, mode, after_dark, bad_weather)[0]
+        for a, b in zip(fastest_path, fastest_path[1:])
+    )
+    if fastest_minutes > budget:
+        raise HTTPException(
+            422,
+            "No route fits that time budget. Increase the slider or choose closer places.",
+        )
+
+    # Keep nondominated time/risk labels per node for a bounded resource-constrained search.
+    labels: dict[NodeId, list[tuple[float, float, int | None]]] = defaultdict(list)
+    labels[start].append((0.0, 0.0, None))
+    queue: list[tuple[float, float, int, NodeId, int]] = [(0.0, 0.0, 0, start, 0)]
+    parent: dict[tuple[NodeId, int], tuple[NodeId, int] | None] = {(start, 0): None}
+    label_ids: dict[NodeId, list[int]] = defaultdict(list)
+    label_ids[start].append(0)
+    next_id = 1
+    sequence = 1
+    while queue and next_id < MAX_SAFETY_SEARCH_LABELS:
+        risk, minutes, _, node, label_id = heapq.heappop(queue)
+        current = next(
+            (item for item, item_id in zip(labels[node], label_ids[node]) if item_id == label_id),
+            None,
+        )
+        if current is None or minutes > budget:
+            continue
+        if node == end:
+            path: list[NodeId] = [end]
+            cursor = (node, label_id)
+            while parent[cursor] is not None:
+                cursor = parent[cursor]  # type: ignore[assignment]
+                path.append(cursor[0])
+            return list(reversed(path))
+        for neighbor in graph.neighbors(node):
+            edge_minutes, edge_risk = _edge_metrics(graph, node, neighbor, mode, after_dark, bad_weather)
+            new_minutes, new_risk = minutes + edge_minutes, risk + edge_risk
+            if new_minutes > budget:
+                continue
+            existing = list(zip(labels[neighbor], label_ids[neighbor]))
+            if any(t <= new_minutes and r <= new_risk for (t, r, _), _ in existing):
+                continue
+            survivors = [(item, item_id) for item, item_id in existing if not (new_minutes <= item[0] and new_risk <= item[1])]
+            labels[neighbor] = [item for item, _ in survivors]
+            label_ids[neighbor] = [item_id for _, item_id in survivors]
+            new_id = next_id
+            next_id += 1
+            labels[neighbor].append((new_minutes, new_risk, label_id))
+            label_ids[neighbor].append(new_id)
+            parent[(neighbor, new_id)] = (node, label_id)
+            heapq.heappush(queue, (new_risk, new_minutes, sequence, neighbor, new_id))
+            sequence += 1
+    if queue:
+        raise HTTPException(
+            503,
+            "Safety optimization reached its search limit. Try a shorter route or a smaller time budget.",
+        )
+    raise HTTPException(500, "Safety optimization ended without finding a feasible route.")
+
+
+def _serialize_route(
+    graph: nx.Graph,
+    path: list[NodeId],
+    mode: str,
+    after_dark: bool,
+    bad_weather: bool,
+) -> dict[str, Any]:
+    distance = sum(graph[a][b]["length"] for a, b in zip(path, path[1:]))
+    risk = sum(
+        _edge_metrics(graph, a, b, mode, after_dark, bad_weather)[1]
+        for a, b in zip(path, path[1:])
+    )
+    minutes = sum(
+        _edge_metrics(graph, a, b, mode, after_dark, bad_weather)[0]
+        for a, b in zip(path, path[1:])
+    )
+    average_risk_per_km = risk / max(distance, 1) * 1000
+    score = max(1, min(99, round(100 - average_risk_per_km * 20)))
+    coordinates = [
+        [graph.nodes[node]["point"][1], graph.nodes[node]["point"][0]]
+        for node in path
+    ]
+    return {
+        "coordinates": coordinates,
+        "distance_km": round(distance / 1000, 2),
+        "minutes": math.ceil(minutes),
+        "safety_score": score,
+    }
+
+
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.get("/api/search")
+def search_places(q: str = Query(min_length=2, max_length=200)) -> list[dict[str, Any]]:
+    try:
+        response = requests.get(
+            "https://nominatim.openstreetmap.org/search",
+            params={"q": q, "format": "jsonv2", "limit": 5, "addressdetails": 1},
+            headers=HEADERS,
+            timeout=10,
+        )
+        response.raise_for_status()
+        results = response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise HTTPException(503, "Place search is temporarily unavailable.") from exc
+    return [
+        {"label": item["display_name"], "lat": float(item["lat"]), "lon": float(item["lon"])}
+        for item in results
+    ]
+
+
+@app.post("/api/route")
+def calculate_route(request: RouteRequest) -> dict[str, Any]:
+    source_graph, source_metadata = _fetch_graph(
+        request.origin, request.destination, request.mode
+    )
+    if not source_graph:
+        raise HTTPException(422, "OpenStreetMap has no suitable paths in this area.")
+    graph = source_graph.copy()
+    start = _nearest_node(graph, (request.origin.lat, request.origin.lon))
+    end = _nearest_node(graph, (request.destination.lat, request.destination.lon))
+    origin_node = "__route_origin__"
+    destination_node = "__route_destination__"
+    graph.add_node(
+        origin_node,
+        point=(request.origin.lat, request.origin.lon),
+        tags={},
+    )
+    graph.add_node(
+        destination_node,
+        point=(request.destination.lat, request.destination.lon),
+        tags={},
+    )
+    connector_tags = {"highway": "residential", "oakville:network_connector": True}
+    origin_distance = _distance_m(
+        (request.origin.lat, request.origin.lon),
+        graph.nodes[start]["point"],
+    )
+    destination_distance = _distance_m(
+        graph.nodes[end]["point"],
+        (request.destination.lat, request.destination.lon),
+    )
+    graph.add_edge(origin_node, start, length=origin_distance, tags=connector_tags)
+    graph.add_edge(start, origin_node, length=origin_distance, tags=connector_tags)
+    graph.add_edge(end, destination_node, length=destination_distance, tags=connector_tags)
+    graph.add_edge(destination_node, end, length=destination_distance, tags=connector_tags)
+    start, end = origin_node, destination_node
+    fastest_nodes = _fastest_path(
+        graph, start, end, request.mode, request.after_dark, request.bad_weather
+    )
+    fastest = _serialize_route(
+        graph, fastest_nodes, request.mode, request.after_dark, request.bad_weather,
+    )
+    budget = request.budget_minutes
+    if fastest["minutes"] > budget:
+        raise HTTPException(
+            422,
+            f"The fastest route takes about {fastest['minutes']} minutes, which exceeds your {budget}-minute budget.",
+        )
+    safest_nodes = _safest_path(
+        graph, start, end, request.mode, request.after_dark, request.bad_weather, budget
+    )
+    safest = _serialize_route(
+        graph, safest_nodes, request.mode, request.after_dark, request.bad_weather,
+    )
+    direct_km = _distance_m(
+        (request.origin.lat, request.origin.lon),
+        (request.destination.lat, request.destination.lon),
+    ) / 1000
+    return {
+        "fastest": fastest,
+        "safest": safest,
+        "sustainability": {
+            "co2_saved_kg": round(direct_km * 0.17, 2),
+            "calories_burned": round(safest["distance_km"] * (42 if request.mode == "walking" else 32)),
+        },
+        "data_sources": source_metadata,
+        "data_note": (
+            "Heuristic safety estimate, not a collision-risk model. No public Oakville collision or municipal "
+            "lighting layer was found in the sources checked; winter tags are not live plowing conditions."
+        ),
+    }

@@ -1,0 +1,13 @@
+{
+  "name": "better-intersections",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "setup": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\setup.ps1",
+    "dev": "concurrently --kill-others --names API,WEB \"backend\\.venv\\Scripts\\python.exe -m uvicorn main:app --app-dir backend --reload --host 127.0.0.1 --port 8000\" \"npm --prefix frontend run dev -- --host 127.0.0.1\"",
+    "test": "npm --prefix frontend run build && powershell -NoProfile -Command \"& .\\backend\\.venv\\Scripts\\python.exe -m unittest discover -s backend -v\""
+  },
+  "devDependencies": {
+    "concurrently": "^9.1.2"
+  }
+}
