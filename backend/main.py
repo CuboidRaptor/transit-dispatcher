@@ -537,8 +537,182 @@ def _fetch_graph(origin: Point, destination: Point, mode: str) -> tuple[nx.DiGra
     return graph, metadata
 
 
+NODE_GRID_CELL = 0.002
+
+
+def _node_grid(
+    graph: nx.Graph,
+) -> tuple[dict[tuple[int, int], list[NodeId]], tuple[int, int, int, int]]:
+    # Cached on the graph itself so the 10-minute GRAPH_CACHE entry reuses it across requests.
+    cached = graph.graph.get("_node_grid")
+    if cached and cached[0] == graph.number_of_nodes():
+        return cached[1], cached[2]
+    grid: dict[tuple[int, int], list[NodeId]] = defaultdict(list)
+    for node, data in graph.nodes(data=True):
+        lat, lon = data["point"]
+        grid[(math.floor(lat / NODE_GRID_CELL), math.floor(lon / NODE_GRID_CELL))].append(node)
+    rows = [cell[0] for cell in grid]
+    cols = [cell[1] for cell in grid]
+    extent = (min(rows), max(rows), min(cols), max(cols))
+    graph.graph["_node_grid"] = (graph.number_of_nodes(), grid, extent)
+    return grid, extent
+
+
 def _nearest_node(graph: nx.Graph, point: tuple[float, float]) -> NodeId:
-    return min(graph.nodes, key=lambda node: _distance_m(graph.nodes[node]["point"], point))
+    if not graph.number_of_nodes():
+        raise ValueError("Cannot snap to an empty graph.")
+    grid, (min_row, max_row, min_col, max_col) = _node_grid(graph)
+    row, col = math.floor(point[0] / NODE_GRID_CELL), math.floor(point[1] / NODE_GRID_CELL)
+    max_ring = max(abs(row - min_row), abs(row - max_row), abs(col - min_col), abs(col - max_col))
+    # Lower bound on metres per degree for any node near this point (1° latitude safety margin).
+    metres_per_degree = 110_000 * math.cos(math.radians(min(89.0, abs(point[0]) + 1)))
+    best: NodeId | None = None
+    best_distance = math.inf
+    for ring in range(max_ring + 1):
+        if best is not None and (ring - 1) * NODE_GRID_CELL * metres_per_degree > best_distance:
+            break
+        if (2 * ring + 1) ** 2 > 4 * len(grid) + 64:
+            # Point is far from every node; a full scan is now cheaper than more rings.
+            return min(graph.nodes, key=lambda node: _distance_m(graph.nodes[node]["point"], point))
+        for d_row in range(-ring, ring + 1):
+            step = 1 if abs(d_row) == ring else 2 * ring
+            for d_col in range(-ring, ring + 1, max(step, 1)):
+                for node in grid.get((row + d_row, col + d_col), ()):
+                    distance = _distance_m(graph.nodes[node]["point"], point)
+                    if distance < best_distance:
+                        best, best_distance = node, distance
+    return best  # type: ignore[return-value]
+
+
+class _RoutingView:
+    """Read-only routing view over a cached graph plus per-request virtual nodes and edges.
+
+    Avoids copying the cached graph on every request and memoizes edge metrics. Degrees include
+    overlay edges so node risk matches what a copied graph with the extra edges would report.
+    """
+
+    def __init__(
+        self,
+        graph: nx.Graph,
+        mode: str,
+        after_dark: bool,
+        bad_weather: bool,
+        extra_nodes: dict[NodeId, dict[str, Any]] | None = None,
+        extra_edges: list[tuple[NodeId, NodeId, dict[str, Any]]] | None = None,
+    ) -> None:
+        self.graph = graph
+        self.mode = mode
+        self.after_dark = after_dark
+        self.bad_weather = bad_weather
+        self.directed = graph.is_directed()
+        self.extra_nodes = extra_nodes or {}
+        self.extra_succ: dict[NodeId, dict[NodeId, dict[str, Any]]] = defaultdict(dict)
+        self.extra_pred: dict[NodeId, dict[NodeId, dict[str, Any]]] = defaultdict(dict)
+        for start, end, data in extra_edges or []:
+            self.extra_succ[start][end] = data
+            self.extra_pred[end][start] = data
+            if not self.directed:
+                self.extra_succ[end][start] = data
+                self.extra_pred[start][end] = data
+        cost_caches = graph.graph.setdefault("_edge_cost_cache", {})
+        self._cost_cache: dict[tuple[NodeId, NodeId], tuple[float, float]] = cost_caches.setdefault(
+            (mode, after_dark, bad_weather), {}
+        )
+        self._metrics: dict[tuple[NodeId, NodeId], tuple[float, float]] = {}
+
+    def __contains__(self, node: NodeId) -> bool:
+        return node in self.extra_nodes or node in self.graph
+
+    def node_data(self, node: NodeId) -> dict[str, Any]:
+        return self.extra_nodes[node] if node in self.extra_nodes else self.graph.nodes[node]
+
+    def degree(self, node: NodeId) -> int:
+        base = self.graph.degree[node] if node in self.graph else 0
+        if self.directed:
+            return base + len(self.extra_succ.get(node, ())) + len(self.extra_pred.get(node, ()))
+        return base + len(self.extra_succ.get(node, ()))
+
+    def neighbors(self, node: NodeId) -> list[NodeId]:
+        base = list(self.graph.adj[node]) if node in self.graph else []
+        return base + list(self.extra_succ.get(node, ()))
+
+    def predecessors(self, node: NodeId) -> list[NodeId]:
+        if node in self.graph:
+            base = list(self.graph.pred[node] if self.directed else self.graph.adj[node])
+        else:
+            base = []
+        return base + list(self.extra_pred.get(node, ()))
+
+    def edge(self, start: NodeId, end: NodeId) -> dict[str, Any]:
+        overlay = self.extra_succ.get(start)
+        if overlay and end in overlay:
+            return overlay[end]
+        return self.graph[start][end]
+
+    def metrics(self, start: NodeId, end: NodeId) -> tuple[float, float]:
+        key = (start, end)
+        cached = self._metrics.get(key)
+        if cached is not None:
+            return cached
+        data = self.edge(start, end)
+        overlay = self.extra_succ.get(start)
+        if overlay and end in overlay:
+            cost = _edge_cost(data, self.mode, self.after_dark, self.bad_weather)
+        else:
+            cost = self._cost_cache.get(key)
+            if cost is None:
+                cost = _edge_cost(data, self.mode, self.after_dark, self.bad_weather)
+                self._cost_cache[key] = cost
+        risk_factor, speed_kmh = cost
+        distance = data["length"]
+        risk = distance / 1000 * risk_factor + _node_risk(self.node_data(end), self.degree(end))
+        minutes = distance / (speed_kmh * 1000 / 60)
+        result = (minutes, risk)
+        self._metrics[key] = result
+        return result
+
+
+def _as_view(graph: Any, mode: str, after_dark: bool, bad_weather: bool) -> _RoutingView:
+    if isinstance(graph, _RoutingView):
+        return graph
+    return _RoutingView(graph, mode, after_dark, bad_weather)
+
+
+def _dijkstra(
+    view: _RoutingView,
+    source: NodeId,
+    metric: int,
+    reverse: bool = False,
+    cutoff: float | None = None,
+    allowed: set[NodeId] | None = None,
+    target: NodeId | None = None,
+) -> tuple[dict[NodeId, float], dict[NodeId, NodeId | None]]:
+    """Dijkstra on minutes (metric=0) or risk (metric=1); returns finalized distances only."""
+    best: dict[NodeId, float] = {source: 0.0}
+    parent: dict[NodeId, NodeId | None] = {source: None}
+    done: dict[NodeId, float] = {}
+    heap: list[tuple[float, int, NodeId]] = [(0.0, 0, source)]
+    sequence = 1
+    while heap:
+        distance, _, node = heapq.heappop(heap)
+        if node in done:
+            continue
+        done[node] = distance
+        if node == target:
+            break
+        for other in view.predecessors(node) if reverse else view.neighbors(node):
+            if other in done or (allowed is not None and other not in allowed):
+                continue
+            weight = (view.metrics(other, node) if reverse else view.metrics(node, other))[metric]
+            candidate = distance + weight
+            if cutoff is not None and candidate > cutoff:
+                continue
+            if candidate < best.get(other, math.inf):
+                best[other] = candidate
+                parent[other] = node
+                heapq.heappush(heap, (candidate, sequence, other))
+                sequence += 1
+    return done, parent
 
 
 def _edge_cost(
@@ -635,30 +809,29 @@ def _node_risk(node_data: dict[str, Any], degree: int) -> float:
 
 
 def _edge_metrics(
-    graph: nx.Graph, start: NodeId, end: NodeId, mode: str, after_dark: bool, bad_weather: bool
+    graph: Any, start: NodeId, end: NodeId, mode: str, after_dark: bool, bad_weather: bool
 ) -> tuple[float, float]:
-    edge = graph[start][end]
-    risk_factor, speed_kmh = _edge_cost(edge, mode, after_dark, bad_weather)
-    distance = edge["length"]
-    risk = distance / 1000 * risk_factor + _node_risk(graph.nodes[end], graph.degree[end])
-    minutes = distance / (speed_kmh * 1000 / 60)
-    return minutes, risk
+    return _as_view(graph, mode, after_dark, bad_weather).metrics(start, end)
 
 
 def _fastest_path(
-    graph: nx.Graph, start: NodeId, end: NodeId, mode: str, after_dark: bool, bad_weather: bool
+    graph: Any, start: NodeId, end: NodeId, mode: str, after_dark: bool, bad_weather: bool
 ) -> list[NodeId]:
-    def weight(a: NodeId, b: NodeId, data: dict[str, Any]) -> float:
-        return _edge_metrics(graph, a, b, mode, after_dark, bad_weather)[0]
-
-    try:
-        return nx.shortest_path(graph, start, end, weight=weight)
-    except (nx.NetworkXNoPath, nx.NodeNotFound) as exc:
-        raise HTTPException(422, "No walkable or bikeable route was found between those places.") from exc
+    view = _as_view(graph, mode, after_dark, bad_weather)
+    no_route = HTTPException(422, "No walkable or bikeable route was found between those places.")
+    if start not in view or end not in view:
+        raise no_route
+    done, parent = _dijkstra(view, start, metric=0, target=end)
+    if end not in done:
+        raise no_route
+    path: list[NodeId] = [end]
+    while parent[path[-1]] is not None:
+        path.append(parent[path[-1]])  # type: ignore[arg-type]
+    return list(reversed(path))
 
 
 def _safest_path(
-    graph: nx.Graph,
+    graph: Any,
     start: NodeId,
     end: NodeId,
     mode: str,
@@ -666,58 +839,63 @@ def _safest_path(
     bad_weather: bool,
     budget: float,
 ) -> list[NodeId]:
-    fastest_path = _fastest_path(graph, start, end, mode, after_dark, bad_weather)
-    fastest_minutes = sum(
-        _edge_metrics(graph, a, b, mode, after_dark, bad_weather)[0]
-        for a, b in zip(fastest_path, fastest_path[1:])
-    )
-    if fastest_minutes > budget:
+    view = _as_view(graph, mode, after_dark, bad_weather)
+    if start not in view or end not in view:
+        raise HTTPException(422, "No walkable or bikeable route was found between those places.")
+    slack = 1e-9
+    # Exact minutes-to-destination for every node that can still finish within the budget.
+    time_to_go, _ = _dijkstra(view, end, metric=0, reverse=True, cutoff=budget + slack)
+    if start not in time_to_go:
         raise HTTPException(
             422,
             "No route fits that time budget. Increase the slider or choose closer places.",
         )
+    # Minimum risk-to-destination ignoring time: admissible, consistent A* bound for the search.
+    risk_to_go, _ = _dijkstra(view, end, metric=1, reverse=True, allowed=set(time_to_go))
 
-    # Keep nondominated time/risk labels per node for a bounded resource-constrained search.
-    labels: dict[NodeId, list[tuple[float, float, int | None]]] = defaultdict(list)
-    labels[start].append((0.0, 0.0, None))
-    queue: list[tuple[float, float, int, NodeId, int]] = [(0.0, 0.0, 0, start, 0)]
-    parent: dict[tuple[NodeId, int], tuple[NodeId, int] | None] = {(start, 0): None}
-    label_ids: dict[NodeId, list[int]] = defaultdict(list)
-    label_ids[start].append(0)
+    # Nondominated (minutes, risk) labels per node; a label is live while its id is in the dict.
+    labels: dict[NodeId, dict[int, tuple[float, float]]] = defaultdict(dict)
+    labels[start][0] = (0.0, 0.0)
+    parent: dict[int, tuple[NodeId, int | None]] = {0: (start, None)}
+    queue: list[tuple[float, float, int, NodeId, int]] = [(risk_to_go[start], 0.0, 0, start, 0)]
     next_id = 1
     sequence = 1
     while queue and next_id < MAX_SAFETY_SEARCH_LABELS:
-        risk, minutes, _, node, label_id = heapq.heappop(queue)
-        current = next(
-            (item for item, item_id in zip(labels[node], label_ids[node]) if item_id == label_id),
-            None,
-        )
-        if current is None or minutes > budget:
+        _, minutes, _, node, label_id = heapq.heappop(queue)
+        current = labels[node].get(label_id)
+        if current is None:
             continue
         if node == end:
-            path: list[NodeId] = [end]
-            cursor = (node, label_id)
-            while parent[cursor] is not None:
-                cursor = parent[cursor]  # type: ignore[assignment]
-                path.append(cursor[0])
+            path: list[NodeId] = []
+            cursor: int | None = label_id
+            while cursor is not None:
+                path_node, cursor = parent[cursor]
+                path.append(path_node)
             return list(reversed(path))
-        for neighbor in graph.neighbors(node):
-            edge_minutes, edge_risk = _edge_metrics(graph, node, neighbor, mode, after_dark, bad_weather)
+        risk = current[1]
+        for neighbor in view.neighbors(node):
+            remaining_risk = risk_to_go.get(neighbor)
+            if remaining_risk is None:
+                continue
+            edge_minutes, edge_risk = view.metrics(node, neighbor)
             new_minutes, new_risk = minutes + edge_minutes, risk + edge_risk
-            if new_minutes > budget:
+            if new_minutes + time_to_go[neighbor] > budget + slack:
                 continue
-            existing = list(zip(labels[neighbor], label_ids[neighbor]))
-            if any(t <= new_minutes and r <= new_risk for (t, r, _), _ in existing):
+            existing = labels[neighbor]
+            if any(t <= new_minutes and r <= new_risk for t, r in existing.values()):
                 continue
-            survivors = [(item, item_id) for item, item_id in existing if not (new_minutes <= item[0] and new_risk <= item[1])]
-            labels[neighbor] = [item for item, _ in survivors]
-            label_ids[neighbor] = [item_id for _, item_id in survivors]
+            for dominated in [
+                item_id for item_id, (t, r) in existing.items()
+                if new_minutes <= t and new_risk <= r
+            ]:
+                del existing[dominated]
             new_id = next_id
             next_id += 1
-            labels[neighbor].append((new_minutes, new_risk, label_id))
-            label_ids[neighbor].append(new_id)
-            parent[(neighbor, new_id)] = (node, label_id)
-            heapq.heappush(queue, (new_risk, new_minutes, sequence, neighbor, new_id))
+            existing[new_id] = (new_minutes, new_risk)
+            parent[new_id] = (neighbor, label_id)
+            heapq.heappush(
+                queue, (new_risk + remaining_risk, new_minutes, sequence, neighbor, new_id)
+            )
             sequence += 1
     if queue:
         raise HTTPException(
@@ -728,25 +906,23 @@ def _safest_path(
 
 
 def _serialize_route(
-    graph: nx.Graph,
+    graph: Any,
     path: list[NodeId],
     mode: str,
     after_dark: bool,
     bad_weather: bool,
 ) -> dict[str, Any]:
-    distance = sum(graph[a][b]["length"] for a, b in zip(path, path[1:]))
-    risk = sum(
-        _edge_metrics(graph, a, b, mode, after_dark, bad_weather)[1]
-        for a, b in zip(path, path[1:])
-    )
-    minutes = sum(
-        _edge_metrics(graph, a, b, mode, after_dark, bad_weather)[0]
-        for a, b in zip(path, path[1:])
-    )
+    view = _as_view(graph, mode, after_dark, bad_weather)
+    distance = risk = minutes = 0.0
+    for a, b in zip(path, path[1:]):
+        distance += view.edge(a, b)["length"]
+        edge_minutes, edge_risk = view.metrics(a, b)
+        minutes += edge_minutes
+        risk += edge_risk
     average_risk_per_km = risk / max(distance, 1) * 1000
     score = max(1, min(99, round(100 - average_risk_per_km * 20)))
     coordinates = [
-        [graph.nodes[node]["point"][1], graph.nodes[node]["point"][0]]
+        [view.node_data(node)["point"][1], view.node_data(node)["point"][0]]
         for node in path
     ]
     return {
@@ -788,34 +964,41 @@ def calculate_route(request: RouteRequest) -> dict[str, Any]:
     )
     if not source_graph:
         raise HTTPException(422, "OpenStreetMap has no suitable paths in this area.")
-    graph = source_graph.copy()
-    start = _nearest_node(graph, (request.origin.lat, request.origin.lon))
-    end = _nearest_node(graph, (request.destination.lat, request.destination.lon))
+    start = _nearest_node(source_graph, (request.origin.lat, request.origin.lon))
+    end = _nearest_node(source_graph, (request.destination.lat, request.destination.lon))
     origin_node = "__route_origin__"
     destination_node = "__route_destination__"
-    graph.add_node(
-        origin_node,
-        point=(request.origin.lat, request.origin.lon),
-        tags={},
-    )
-    graph.add_node(
-        destination_node,
-        point=(request.destination.lat, request.destination.lon),
-        tags={},
-    )
     connector_tags = {"highway": "residential", "oakville:network_connector": True}
     origin_distance = _distance_m(
         (request.origin.lat, request.origin.lon),
-        graph.nodes[start]["point"],
+        source_graph.nodes[start]["point"],
     )
     destination_distance = _distance_m(
-        graph.nodes[end]["point"],
+        source_graph.nodes[end]["point"],
         (request.destination.lat, request.destination.lon),
     )
-    graph.add_edge(origin_node, start, length=origin_distance, tags=connector_tags)
-    graph.add_edge(start, origin_node, length=origin_distance, tags=connector_tags)
-    graph.add_edge(end, destination_node, length=destination_distance, tags=connector_tags)
-    graph.add_edge(destination_node, end, length=destination_distance, tags=connector_tags)
+    origin_edge = {"length": origin_distance, "tags": connector_tags}
+    destination_edge = {"length": destination_distance, "tags": connector_tags}
+    # Virtual endpoints live in a per-request overlay so the cached graph is never copied or mutated.
+    graph = _RoutingView(
+        source_graph,
+        request.mode,
+        request.after_dark,
+        request.bad_weather,
+        extra_nodes={
+            origin_node: {"point": (request.origin.lat, request.origin.lon), "tags": {}},
+            destination_node: {
+                "point": (request.destination.lat, request.destination.lon),
+                "tags": {},
+            },
+        },
+        extra_edges=[
+            (origin_node, start, origin_edge),
+            (start, origin_node, origin_edge),
+            (end, destination_node, destination_edge),
+            (destination_node, end, destination_edge),
+        ],
+    )
     start, end = origin_node, destination_node
     fastest_nodes = _fastest_path(
         graph, start, end, request.mode, request.after_dark, request.bad_weather
