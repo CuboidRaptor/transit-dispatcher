@@ -79,6 +79,9 @@ CITY_CACHE_DIR = Path(os.getenv("CITY_CACHE_DIR", str(Path(__file__).parent / ".
 CITY_CACHE_MAX_AGE_S = float(os.getenv("CITY_CACHE_MAX_AGE_HOURS", "24")) * 3600
 CITY_CACHE: dict[str, list[tuple[tuple[float, float, float, float], dict[str, Any]]]] = {}
 CITY_CACHE_SAVED_AT: dict[str, float] = {}
+FREEWAY_SPEED_KMH = 90
+DEAD_END_SNAP_M = 12.0
+ISLAND_BRIDGE_M = 20.0
 MAX_SAFETY_SEARCH_LABELS = 60_000
 NodeId = int | str | tuple[float, float]
 
@@ -458,6 +461,13 @@ def _build_city_graph(
                 "Bike Lane", "Buffered Bike Lane", "Paved Shoulder", "Sharrow", "Signed Route",
             }:
                 continue
+            speed_limit = properties.get("SPEED_LIMIT")
+            if (
+                source == "Oakville road network"
+                and isinstance(speed_limit, (int, float))
+                and speed_limit >= FREEWAY_SPEED_KMH
+            ):
+                continue  # QEW, 403, 407: no walking or cycling allowed.
 
             tags = _city_feature_tags(source, properties)
             for line in _feature_lines(feature):
@@ -506,7 +516,140 @@ def _build_city_graph(
                         _add_city_edge(graph, start, end, distance, connector_tags)
                         _add_city_edge(graph, end, start, distance, connector_tags)
 
+    _join_dead_ends(graph)
     return graph, edge_counts
+
+
+def _project_onto_segment(
+    point: tuple[float, float], a: tuple[float, float], b: tuple[float, float]
+) -> tuple[float, float]:
+    """(distance in metres, fraction along a→b) of the closest point; coordinates are (lon, lat)."""
+    x_scale = 111_320 * math.cos(math.radians(point[1]))
+    ax, ay = (a[0] - point[0]) * x_scale, (a[1] - point[1]) * 111_320
+    bx, by = (b[0] - point[0]) * x_scale, (b[1] - point[1]) * 111_320
+    dx, dy = bx - ax, by - ay
+    length_squared = dx * dx + dy * dy
+    if length_squared == 0:
+        return math.hypot(ax, ay), 0.0
+    fraction = max(0.0, min(1.0, -(ax * dx + ay * dy) / length_squared))
+    return math.hypot(ax + fraction * dx, ay + fraction * dy), fraction
+
+
+def _is_connector(graph: nx.DiGraph, start: NodeId, end: NodeId) -> bool:
+    data = graph.get_edge_data(start, end) or graph.get_edge_data(end, start)
+    return bool(data["tags"].get("oakville:network_connector"))
+
+
+def _line_ends(graph: nx.DiGraph) -> list[NodeId]:
+    """Nodes at the end of a street or path line (one real neighbour, connectors ignored)."""
+    ends = []
+    for node in graph.nodes:
+        neighbors = set(graph.succ[node]) | set(graph.pred[node])
+        real = [other for other in neighbors if not _is_connector(graph, node, other)]
+        if len(real) == 1:
+            ends.append(node)
+    return ends
+
+
+def _join_dead_ends(graph: nx.DiGraph) -> int:
+    """Connect line ends to a nearby road or path they stop against (T-junctions).
+
+    Oakville trails and bike lanes usually end part-way along a road segment rather than at
+    one of its vertices, so endpoint-to-endpoint joining leaves them as unreachable islands.
+    A second pass links ends still stranded off the main network to its nearest line.
+    Crossing lines are deliberately not joined: creek trails pass under road bridges.
+    """
+    unjoined = [
+        node for node in _line_ends(graph)
+        if len(set(graph.succ[node]) | set(graph.pred[node])) == 1
+    ]
+    joined = _attach_to_segments(graph, unjoined, DEAD_END_SNAP_M)
+    if not graph.number_of_nodes():
+        return joined
+    main = max(nx.strongly_connected_components(graph), key=len)
+    stranded = [node for node in _line_ends(graph) if node not in main]
+    return joined + _attach_to_segments(graph, stranded, ISLAND_BRIDGE_M, only_within=main)
+
+
+def _attach_to_segments(
+    graph: nx.DiGraph,
+    nodes: list[NodeId],
+    max_distance_m: float,
+    only_within: set[NodeId] | None = None,
+) -> int:
+    """Link each node to the closest line within max_distance_m, splitting that line if needed."""
+    segments: set[tuple[Any, Any]] = set()
+    for start, end in graph.edges():
+        if _is_connector(graph, start, end):
+            continue
+        if only_within is not None and (start not in only_within or end not in only_within):
+            continue
+        segments.add((start, end) if start <= end else (end, start))
+    cell = 0.0003
+    grid: dict[tuple[int, int], list[tuple[Any, Any]]] = defaultdict(list)
+    for a, b in segments:
+        for x in range(math.floor(min(a[0], b[0]) / cell), math.floor(max(a[0], b[0]) / cell) + 1):
+            for y in range(math.floor(min(a[1], b[1]) / cell), math.floor(max(a[1], b[1]) / cell) + 1):
+                grid[(x, y)].append((a, b))
+
+    splits: dict[tuple[Any, Any], list[tuple[float, tuple[float, float]]]] = defaultdict(list)
+    joins: list[tuple[Any, Any, float]] = []
+    for node in nodes:
+        x, y = math.floor(node[0] / cell), math.floor(node[1] / cell)
+        best: tuple[float, float, tuple[Any, Any]] | None = None
+        seen: set[tuple[Any, Any]] = set()
+        for gx in range(x - 1, x + 2):
+            for gy in range(y - 1, y + 2):
+                for segment in grid.get((gx, gy), ()):
+                    if segment in seen or node in segment:
+                        continue
+                    seen.add(segment)
+                    distance, fraction = _project_onto_segment(node, *segment)
+                    if distance <= max_distance_m and (best is None or distance < best[0]):
+                        best = (distance, fraction, segment)
+        if best is None:
+            continue
+        distance, fraction, (a, b) = best
+        segment_m = _distance_m((a[1], a[0]), (b[1], b[0]))
+        if fraction * segment_m <= 1.5:
+            joins.append((node, a, distance))
+        elif (1 - fraction) * segment_m <= 1.5:
+            joins.append((node, b, distance))
+        else:
+            target = (
+                round(a[0] + (b[0] - a[0]) * fraction, 6),
+                round(a[1] + (b[1] - a[1]) * fraction, 6),
+            )
+            splits[(a, b)].append((fraction, target))
+            joins.append((node, target, distance))
+
+    for (a, b), points in splits.items():
+        forward = graph.get_edge_data(a, b)
+        backward = graph.get_edge_data(b, a)
+        chain = [a] + [p for _, p in sorted(set(points)) if p not in (a, b)] + [b]
+        if forward:
+            graph.remove_edge(a, b)
+        if backward:
+            graph.remove_edge(b, a)
+        for start, end in zip(chain, chain[1:]):
+            if start == end:
+                continue
+            for node in (start, end):
+                if node not in graph:
+                    graph.add_node(node, point=(node[1], node[0]), tags={})
+            length = _distance_m((start[1], start[0]), (end[1], end[0])) or 0.01
+            if forward:
+                graph.add_edge(start, end, length=length, tags=dict(forward["tags"]))
+            if backward:
+                graph.add_edge(end, start, length=length, tags=dict(backward["tags"]))
+
+    connector_tags = {"highway": "residential", "oakville:network_connector": True}
+    for node, target, distance in joins:
+        if node == target:
+            continue
+        _add_city_edge(graph, node, target, max(distance, 0.01), connector_tags)
+        _add_city_edge(graph, target, node, max(distance, 0.01), connector_tags)
+    return len(joins)
 
 
 def _fetch_graph(origin: Point, destination: Point, mode: str) -> tuple[nx.DiGraph, dict[str, Any]]:
@@ -693,9 +836,30 @@ def _node_grid(
     return grid, extent
 
 
-def _nearest_node(graph: nx.Graph, point: tuple[float, float]) -> NodeId:
+def _main_component(graph: nx.Graph) -> set[NodeId]:
+    """Largest set of mutually reachable nodes; cached on the graph like the node grid."""
+    cached = graph.graph.get("_main_component")
+    if cached and cached[0] == graph.number_of_nodes():
+        return cached[1]
+    components = (
+        nx.strongly_connected_components(graph) if graph.is_directed() else nx.connected_components(graph)
+    )
+    largest = max(components, key=len)
+    graph.graph["_main_component"] = (graph.number_of_nodes(), largest)
+    return largest
+
+
+def _snap_to_network(graph: nx.Graph, point: tuple[float, float]) -> NodeId:
+    """Nearest node from which the rest of the network is reachable, never a stranded fragment."""
+    return _nearest_node(graph, point, _main_component(graph))
+
+
+def _nearest_node(
+    graph: nx.Graph, point: tuple[float, float], allowed: set[NodeId] | None = None
+) -> NodeId:
     if not graph.number_of_nodes():
         raise ValueError("Cannot snap to an empty graph.")
+    candidates = graph.nodes if allowed is None else allowed
     grid, (min_row, max_row, min_col, max_col) = _node_grid(graph)
     row, col = math.floor(point[0] / NODE_GRID_CELL), math.floor(point[1] / NODE_GRID_CELL)
     max_ring = max(abs(row - min_row), abs(row - max_row), abs(col - min_col), abs(col - max_col))
@@ -708,11 +872,13 @@ def _nearest_node(graph: nx.Graph, point: tuple[float, float]) -> NodeId:
             break
         if (2 * ring + 1) ** 2 > 4 * len(grid) + 64:
             # Point is far from every node; a full scan is now cheaper than more rings.
-            return min(graph.nodes, key=lambda node: _distance_m(graph.nodes[node]["point"], point))
+            return min(candidates, key=lambda node: _distance_m(graph.nodes[node]["point"], point))
         for d_row in range(-ring, ring + 1):
             step = 1 if abs(d_row) == ring else 2 * ring
             for d_col in range(-ring, ring + 1, max(step, 1)):
                 for node in grid.get((row + d_row, col + d_col), ()):
+                    if allowed is not None and node not in allowed:
+                        continue
                     distance = _distance_m(graph.nodes[node]["point"], point)
                     if distance < best_distance:
                         best, best_distance = node, distance
@@ -1170,8 +1336,8 @@ def calculate_route(request: RouteRequest) -> dict[str, Any]:
     )
     if not source_graph:
         raise HTTPException(422, "OpenStreetMap has no suitable paths in this area.")
-    start = _nearest_node(source_graph, (request.origin.lat, request.origin.lon))
-    end = _nearest_node(source_graph, (request.destination.lat, request.destination.lon))
+    start = _snap_to_network(source_graph, (request.origin.lat, request.origin.lon))
+    end = _snap_to_network(source_graph, (request.destination.lat, request.destination.lon))
     origin_node = "__route_origin__"
     destination_node = "__route_destination__"
     connector_tags = {"highway": "residential", "oakville:network_connector": True}

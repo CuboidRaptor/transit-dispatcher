@@ -412,6 +412,72 @@ class SafetyWeightingTests(unittest.TestCase):
         self.assertEqual(main._safest_path(graph, "s", "e", "walking", False, False, 19), ["s", "r", "e"])
 
 
+
+def line(coordinates, **properties):
+    return {"geometry": {"type": "LineString", "coordinates": coordinates}, "properties": properties}
+
+
+def city_datasets(trails=(), sidewalks=(), cycling=(), roads=()):
+    return {
+        "Oakville trails": list(trails),
+        "Oakville sidewalks": list(sidewalks),
+        "Oakville cycling facilities": list(cycling),
+        "Oakville road network": list(roads),
+    }
+
+
+class CityNetworkConnectivityTests(unittest.TestCase):
+    # Extra vertices away from the trail keep the road the clearly larger (main) network.
+    ROAD = line(
+        [[-79.6800, 43.4400], [-79.6700, 43.4400], [-79.6690, 43.4400], [-79.6680, 43.4400]],
+        SPEED_LIMIT=50, STREET_NAME="Main",
+    )
+
+    def test_trail_ending_mid_road_segment_is_joined_for_biking(self):
+        # Trail stops ~6 m north of the road, half-way along a single road segment.
+        trail = line([[-79.6750, 43.44005], [-79.6750, 43.4450]], ASSET_TYPE="Multi-use")
+        graph, _ = main._build_city_graph(city_datasets(trails=[trail], roads=[self.ROAD]), "biking")
+
+        self.assertTrue(nx.has_path(graph, (-79.68, 43.44), (-79.675, 43.445)))
+        self.assertTrue(nx.has_path(graph, (-79.675, 43.445), (-79.67, 43.44)))
+
+    def test_stranded_trail_is_bridged_to_main_network_within_20m(self):
+        # Ends ~15 m from the road: beyond the first 12 m pass, inside the island bridge.
+        trail = line([[-79.6750, 43.44014], [-79.6750, 43.4450]], ASSET_TYPE="Multi-use")
+        graph, _ = main._build_city_graph(city_datasets(trails=[trail], roads=[self.ROAD]), "biking")
+
+        self.assertTrue(nx.has_path(graph, (-79.68, 43.44), (-79.675, 43.445)))
+
+    def test_lines_further_than_20m_stay_separate(self):
+        trail = line([[-79.6750, 43.4404], [-79.6750, 43.4450]], ASSET_TYPE="Multi-use")
+        graph, _ = main._build_city_graph(city_datasets(trails=[trail], roads=[self.ROAD]), "biking")
+
+        self.assertFalse(nx.has_path(graph, (-79.68, 43.44), (-79.675, 43.445)))
+
+    def test_freeways_are_not_routable(self):
+        freeway = line([[-79.69, 43.45], [-79.68, 43.45]], SPEED_LIMIT=100, STREET_NAME="QEW")
+        for mode in ("walking", "biking"):
+            graph, _ = main._build_city_graph(city_datasets(roads=[freeway, self.ROAD]), mode)
+            self.assertNotIn((-79.69, 43.45), graph, mode)
+            self.assertIn((-79.68, 43.44), graph, mode)
+
+    def test_route_endpoints_snap_to_main_network_not_nearby_fragment(self):
+        graph = nx.DiGraph()
+        chain = [(43.4400 + i * 0.001, -79.6700) for i in range(6)]
+        for index, point in enumerate(chain):
+            graph.add_node(index, point=point, tags={})
+        for index in range(5):
+            graph.add_edge(index, index + 1, length=111, tags={"highway": "residential"})
+            graph.add_edge(index + 1, index, length=111, tags={"highway": "residential"})
+        graph.add_node("island-a", point=(43.4400, -79.6690), tags={})
+        graph.add_node("island-b", point=(43.4401, -79.6690), tags={})
+        graph.add_edge("island-a", "island-b", length=11, tags={"highway": "path"})
+        graph.add_edge("island-b", "island-a", length=11, tags={"highway": "path"})
+
+        self.assertEqual(main._nearest_node(graph, (43.4400, -79.6689)), "island-a")
+        self.assertIn(main._snap_to_network(graph, (43.4400, -79.6689)), range(6))
+
+
 class MapDataCacheTests(unittest.TestCase):
     def setUp(self):
         self.origin = main.Point(label="Start", lat=43.444, lon=-79.669)
